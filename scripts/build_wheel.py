@@ -221,8 +221,6 @@ def ensure_real_webview2_windows() -> List[Path]:
                     "/EHsc",
                     "/DUNICODE",
                     "/D_UNICODE",
-                    "/DWEBVIEW_STATIC",
-                    "/DWEBVIEW_EDGE",
                     f"/I{inc_wv}",
                     f"/I{inc_wv2}",
                     "/c",
@@ -342,7 +340,8 @@ def main() -> int:
 
     # 1. Compile and link the native Blood binary in release mode.
     out_bin = ROOT / exe_name
-    run(["blood", "build", "bloody_jupyter.main", "--release", "-o", str(out_bin)], env=build_env)
+    blood_bin = shutil.which("blood") or "blood"
+    run([blood_bin, "build", "bloody_jupyter.main", "--release", "-o", str(out_bin)], env=build_env)
 
     # 2. Stage binary and runtime DLLs into python/bloody_jupyter/bin/.
     BIN_DIR.mkdir(parents=True, exist_ok=True)

@@ -112,7 +112,12 @@ jobs:
             chmod +x "$BIN_PATH"
           fi
           BIN_DIR="$(dirname "$BIN_PATH")"
-          echo "$BIN_DIR" >> "$GITHUB_PATH"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            WIN_BIN_DIR="$(cygpath -w "$BIN_DIR")"
+            echo "$WIN_BIN_DIR" >> "$GITHUB_PATH"
+          else
+            echo "$BIN_DIR" >> "$GITHUB_PATH"
+          fi
           "$BIN_PATH" --version
 
       - name: Build platform-tagged wheel
