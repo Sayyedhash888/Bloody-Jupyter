@@ -29,6 +29,7 @@ ROOT = Path(__file__).resolve().parent.parent
 BIN_DIR = ROOT / "python" / "bloody_jupyter" / "bin"
 DIST_DIR = ROOT / "dist"
 WIN_NATIVE_DIR = ROOT / "native" / "win-x64"
+UNIX_NATIVE_DIR = ROOT / "native" / "unix"
 
 WEBVIEW_HEADER_URL = "https://raw.githubusercontent.com/webview/webview/0.12.0/core/include/webview/webview.h"
 WEBVIEW2_NUGET_INDEX_URL = "https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/index.json"
@@ -262,6 +263,44 @@ def ensure_real_webview2_windows() -> List[Path]:
     return runtime_dlls
 
 
+def prepare_unix_native_libs() -> None:
+    """Download upstream webview.h v0.12.0 and compile real `native/unix/libwebview.a`."""
+    UNIX_NATIVE_DIR.mkdir(parents=True, exist_ok=True)
+    out_lib = UNIX_NATIVE_DIR / "libwebview.a"
+    if out_lib.is_file():
+        return
+
+    webview_hdr_dir = UNIX_NATIVE_DIR / "webview"
+    webview_hdr = webview_hdr_dir / "webview" / "webview.h"
+    download_file(WEBVIEW_HEADER_URL, webview_hdr)
+
+    cxx = _find_cxx_compiler()
+    ar = _find_archiver()
+    if not cxx or not ar:
+        raise RuntimeError("No C++ compiler/archiver found on PATH (expected clang++/g++ + ar).")
+
+    src_cpp = UNIX_NATIVE_DIR / "webview_shim.cpp"
+    obj = UNIX_NATIVE_DIR / "webview.o"
+    is_macos = platform.system().lower() == "darwin"
+
+    cmd: List[str] = [cxx, "-std=c++17", "-O2", "-DWEBVIEW_STATIC", f"-I{webview_hdr_dir}"]
+    if is_macos:
+        cmd.extend(["-DWEBVIEW_COCOA", "-x", "objective-c++"])
+    else:
+        cmd.append("-DWEBVIEW_GTK")
+        cflags = subprocess.check_output(
+            ["pkg-config", "--cflags", "gtk+-3.0", "webkit2gtk-4.1"],
+            text=True,
+        ).split()
+        cmd.extend(cflags)
+    cmd.extend(["-c", str(src_cpp), "-o", str(obj)])
+    run(cmd)
+    run([ar, "rcs", str(out_lib), str(obj)])
+    if obj.exists():
+        obj.unlink()
+    print(f"Built real Unix webview library: {out_lib}", flush=True)
+
+
 def prepare_windows_native_libs() -> List[Path]:
     WIN_NATIVE_DIR.mkdir(parents=True, exist_ok=True)
     runtime_dlls: List[Path] = []
@@ -298,6 +337,8 @@ def main() -> int:
         existing_lib = build_env.get("LIB", "")
         native_str = str(WIN_NATIVE_DIR)
         build_env["LIB"] = f"{native_str};{existing_lib}" if existing_lib else native_str
+    else:
+        prepare_unix_native_libs()
 
     # 1. Compile and link the native Blood binary in release mode.
     out_bin = ROOT / exe_name

@@ -53,11 +53,14 @@ Package {
             libs: ["zmq", "webview", "ole32", "comctl32", "shlwapi", "version", "user32", "shell32", "gdi32", "advapi32"]
         }
         linux: Link {
+            lib_dirs: ["native/unix"]
             libs: ["zmq", "webview", "gtk-3", "webkit2gtk-4.1", "stdc++"]
         }
         macos: Link {
-            libs: ["zmq", "webview"]
+            lib_dirs: ["native/unix"]
+            libs: ["zmq", "webview", "c++"]
             frameworks: ["WebKit", "Cocoa"]
+            ld_flags: ["-L/opt/homebrew/lib"]
         }
     }
 }

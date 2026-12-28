@@ -98,7 +98,7 @@ jobs:
           ARCHIVE="blood-${BLOOD_SUFFIX}"
           curl -fsSL --retry 3 --retry-delay 2 --retry-all-errors "$ASSET_URL" -o "$ARCHIVE"
           if [[ "$ARCHIVE" == *.zip ]]; then
-            unzip -q "$ARCHIVE" -d "$HOME/.blood-toolchain"
+            python -c "import zipfile, sys; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" "$ARCHIVE" "$HOME/.blood-toolchain"
           else
             tar -xzf "$ARCHIVE" -C "$HOME/.blood-toolchain"
           fi

@@ -14,7 +14,9 @@ build/
 *.pdb
 *.lib
 *.exp
+*.a
 .bloody-cache.sqlite
 native/win-x64/webview/
 native/win-x64/webview2/
 native/win-x64/zeromq/
+native/unix/webview/
