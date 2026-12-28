@@ -1,0 +1,53 @@
+[build-system]
+requires = ["setuptools>=68", "wheel>=0.43"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bloody-jupyter"
+version = "0.2.0"
+description = "Ultra-lightweight native desktop Jupyter client written in Blood with Data Wrangler, Variable Inspector, and zero HTTP server."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+keywords = ["jupyter", "notebook", "zeromq", "blood", "data-wrangler", "native"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Win32 (MS Windows)",
+    "Environment :: MacOS X",
+    "Environment :: X11 Applications :: GTK",
+    "Framework :: Jupyter",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+]
+dependencies = [
+    "ipykernel>=6.20",
+    "pandas>=2.0",
+]
+
+[project.scripts]
+bloody = "bloody_jupyter.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/Sayyedhash888/Bloody-Jupyter"
+Repository = "https://github.com/Sayyedhash888/Bloody-Jupyter"
+Issues = "https://github.com/Sayyedhash888/Bloody-Jupyter/issues"
+
+[tool.setuptools]
+include-package-data = true
+
+[tool.setuptools.packages.find]
+where = ["python"]
+
+[tool.setuptools.package-data]
+bloody_jupyter = ["bin/*"]

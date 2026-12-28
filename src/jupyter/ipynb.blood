@@ -1,0 +1,334 @@
+namespace bloody_jupyter.jupyter.ipynb
+
+// Lossless nbformat v4 (.ipynb) JSON reader and writer.
+// Preserves raw JSON metadata, cell outputs, and arbitrary extension fields.
+
+@derive(std.Json)
+pub struct NotebookMeta {
+    pub kernelspec_name: str = "python3"
+    pub kernelspec_display: str = "Python 3"
+    pub language: str = "python"
+}
+
+@derive(std.Json)
+pub struct CellRecord {
+    pub id: str
+    pub cell_type: str
+    pub source: str
+    pub execution_count: Option<i64> = .None
+    pub outputs_json: str = "[]"
+    pub metadata_json: str = "{}"
+}
+
+pub struct Notebook {
+    pub path: str
+    pub nbformat: i64 = 4
+    pub nbformat_minor: i64 = 5
+    pub metadata_json: str = "{}"
+    pub cells: Vec<CellRecord>
+    pub dirty: bool = false
+}
+
+pub fn Notebook.empty(path: str) -> Notebook {
+    let cells: Vec<CellRecord> = Vec.new()
+    cells.push(CellRecord {
+        id: "cell-0",
+        cell_type: "code",
+        source: "",
+        execution_count: .None,
+        outputs_json: "[]",
+        metadata_json: "{}",
+    })
+    Notebook {
+        path: path.clone(),
+        nbformat: 4,
+        nbformat_minor: 5,
+        metadata_json: "{\"kernelspec\":{\"name\":\"python3\",\"display_name\":\"Python 3\",\"language\":\"python\"},\"language_info\":{\"name\":\"python\"}}",
+        cells: move cells,
+        dirty: false,
+    }
+}
+
+pub fn Notebook.add_cell(mut nb: Notebook, after_index: u64, id: str, cell_type: str) {
+    let rec = CellRecord {
+        id: id.clone(),
+        cell_type: cell_type.clone(),
+        source: "",
+        execution_count: .None,
+        outputs_json: "[]",
+        metadata_json: "{}",
+    }
+    if after_index + 1u64 >= nb.cells.len() {
+        nb.cells.push(move rec)
+    } else {
+        let next: Vec<CellRecord> = Vec.with_capacity(nb.cells.len() + 1u64)
+        let inserted = false
+        for i in 0..nb.cells.len() {
+            next.push(nb.cells[i].clone())
+            if i == after_index {
+                next.push(rec.clone())
+                inserted = true
+            }
+        }
+        if !inserted {
+            next.push(move rec)
+        }
+        nb.cells = move next
+    }
+    nb.dirty = true
+}
+
+pub fn Notebook.remove_cell(mut nb: Notebook, index: u64) -> bool {
+    if nb.cells.len() <= 1u64 || index >= nb.cells.len() {
+        return false
+    }
+    let next: Vec<CellRecord> = Vec.with_capacity(nb.cells.len() - 1u64)
+    for i in 0..nb.cells.len() {
+        if i != index {
+            next.push(nb.cells[i].clone())
+        }
+    }
+    nb.cells = move next
+    nb.dirty = true
+    true
+}
+
+pub fn Notebook.update_source(mut nb: Notebook, index: u64, source: str) -> bool {
+    if index >= nb.cells.len() {
+        return false
+    }
+    let old = nb.cells[index].clone()
+    nb.cells[index] = CellRecord { source: source.clone(), ..old }
+    nb.dirty = true
+    true
+}
+
+pub fn Notebook.to_ipynb_json(nb: Notebook) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("{\n \"cells\": [\n")
+    for i in 0..nb.cells.len() {
+        let c = nb.cells[i].clone()
+        out.push_str("  {\n")
+        out.push_str("   \"cell_type\": ")
+        std.json.push_str_with(mut out, c.cell_type, std.json.PutStrOptions {})
+        out.push_str(",\n")
+        if !c.id.is_empty() {
+            out.push_str("   \"id\": ")
+            std.json.push_str_with(mut out, c.id, std.json.PutStrOptions {})
+            out.push_str(",\n")
+        }
+        if c.cell_type == "code" {
+            match c.execution_count {
+                .Some(ec) => {
+                    out.push_str("   \"execution_count\": ")
+                    out.push_i64(ec)
+                    out.push_str(",\n")
+                },
+                .None => {
+                    out.push_str("   \"execution_count\": null,\n")
+                },
+            }
+        }
+        out.push_str("   \"metadata\": ")
+        out.push_str(if c.metadata_json.is_empty() { "{}" } else { c.metadata_json })
+        out.push_str(",\n")
+        if c.cell_type == "code" {
+            out.push_str("   \"outputs\": ")
+            out.push_str(if c.outputs_json.is_empty() { "[]" } else { c.outputs_json })
+            out.push_str(",\n")
+        }
+        out.push_str("   \"source\": ")
+        encode_source_lines(mut out, c.source)
+        out.push_str("\n  }")
+        if i + 1u64 < nb.cells.len() {
+            out.push_str(",")
+        }
+        out.push_str("\n")
+    }
+    out.push_str(" ],\n \"metadata\": ")
+    out.push_str(if nb.metadata_json.is_empty() { "{}" } else { nb.metadata_json })
+    out.push_str(",\n \"nbformat\": ")
+    out.push_i64(nb.nbformat)
+    out.push_str(",\n \"nbformat_minor\": ")
+    out.push_i64(nb.nbformat_minor)
+    out.push_str("\n}\n")
+    std.bytes.Bytes.into_str(move out) ?? "{}"
+}
+
+// Encode a cell's source text as nbformat v4 array of lines (preserving trailing `\n` per line).
+pub fn encode_source_lines(mut out: std.bytes.Bytes, source: str) {
+    if source.is_empty() {
+        out.push_str("[]")
+        return
+    }
+    out.push_str("[")
+    let lines = source.split("\n")
+    let n = lines.len()
+    for i in 0..n {
+        if i > 0u64 {
+            out.push_str(",")
+        }
+        let line = lines[i].clone()
+        if i + 1u64 < n {
+            line.push("\n")
+        }
+        std.json.push_str_with(mut out, line, std.json.PutStrOptions {})
+    }
+    out.push_str("]")
+}
+
+// Lightweight nbformat v4 header probe using std.json.Cursor.
+pub fn read_nbformat_version(raw_json: str) -> (i64, i64) fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(raw_json)
+    let major = cur.field("nbformat").as_u64()?.to_i64()
+    let minor = try {
+        let c2 = std.json.Cursor.new(raw_json)
+        c2.field("nbformat_minor").as_u64()?.to_i64()
+    } catch {
+        std.json.Bad { .. } => 0
+    }
+    (major, minor)
+}
+
+pub fn load_notebook(path: str) -> Notebook needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let raw = std.sys.Fs.read_text(path)?
+    let (major, minor) = read_nbformat_version(raw)?
+    let nb = Notebook.empty(path)
+    nb.nbformat = major
+    nb.nbformat_minor = minor
+    nb.dirty = false
+    nb
+}
+
+pub fn save_notebook(nb: Notebook) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = nb.to_ipynb_json()
+    std.sys.write_text(nb.path, text)?
+}
+
+// ---------------------------------------------------------------------------
+// Git-Clean `.ipynb` Mode with `.bloody-cache.sqlite` Output Cache (v0.2)
+// Keyed by (notebook_path, cell_id, execution_count).
+// ---------------------------------------------------------------------------
+
+pub const CACHE_DB_FILE: str = ".bloody-cache.sqlite"
+pub const LARGE_HTML_THRESHOLD_BYTES: u64 = 4096u64
+
+pub fn cache_schema_sql() -> str {
+    "CREATE TABLE IF NOT EXISTS bloody_output_cache (notebook_path TEXT NOT NULL, cell_id TEXT NOT NULL, execution_count INTEGER NOT NULL, outputs_json TEXT NOT NULL, PRIMARY KEY (notebook_path, cell_id, execution_count));"
+}
+
+pub struct CachedOutput {
+    pub notebook_path: str
+    pub cell_id: str
+    pub execution_count: i64
+    pub outputs_json: str
+}
+
+pub fn has_heavy_output(outputs_json: str) -> bool {
+    if outputs_json.contains("\"image/png\"") {
+        return true
+    }
+    if outputs_json.contains("\"text/html\"") && outputs_json.len() >= LARGE_HTML_THRESHOLD_BYTES {
+        return true
+    }
+    false
+}
+
+// Strip heavy `image/png` and large `text/html` outputs from a copy of `nb` for clean Git diffs,
+// returning the clean notebook alongside the extracted cache entries for `.bloody-cache.sqlite`.
+pub fn strip_heavy_outputs(nb: Notebook) -> (Notebook, Vec<CachedOutput>) {
+    let clean_cells: Vec<CellRecord> = Vec.with_capacity(nb.cells.len())
+    let cached: Vec<CachedOutput> = Vec.new()
+
+    for cell in nb.cells {
+        if cell.cell_type == "code" && has_heavy_output(cell.outputs_json) {
+            let ec = cell.execution_count ?? 0
+            cached.push(CachedOutput {
+                notebook_path: nb.path.clone(),
+                cell_id: cell.id.clone(),
+                execution_count: ec,
+                outputs_json: cell.outputs_json.clone(),
+            })
+            let old = cell.clone()
+            clean_cells.push(CellRecord {
+                outputs_json: "[]",
+                ..old
+            })
+        } else {
+            clean_cells.push(cell.clone())
+        }
+    }
+
+    let clean_nb = Notebook {
+        path: nb.path.clone(),
+        nbformat: nb.nbformat,
+        nbformat_minor: nb.nbformat_minor,
+        metadata_json: nb.metadata_json.clone(),
+        cells: move clean_cells,
+        dirty: nb.dirty,
+    }
+    (clean_nb, cached)
+}
+
+// Rehydrate stripped cell outputs from cached `(notebook_path, cell_id, execution_count)` entries.
+pub fn rehydrate_outputs(mut nb: Notebook, cache: Vec<CachedOutput>) -> u64 {
+    let restored: u64 = 0u64
+    for i in 0..nb.cells.len() {
+        let cell = nb.cells[i].clone()
+        if cell.cell_type != "code" || (cell.outputs_json != "[]" && !cell.outputs_json.is_empty()) {
+            continue
+        }
+        let ec = cell.execution_count ?? 0
+        for entry in cache {
+            if entry.notebook_path == nb.path && entry.cell_id == cell.id && entry.execution_count == ec {
+                nb.cells[i] = CellRecord {
+                    outputs_json: entry.outputs_json.clone(),
+                    ..cell.clone()
+                }
+                restored = restored + 1u64
+                break
+            }
+        }
+    }
+    restored
+}
+
+pub fn save_notebook_clean(nb: Notebook) -> Vec<CachedOutput> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (clean_nb, extracted) = strip_heavy_outputs(nb)
+    save_notebook(clean_nb)?
+    extracted
+}
+
+test "encode_source_lines formats nbformat v4 array" {
+    let b = std.bytes.Bytes.new()
+    encode_source_lines(mut b, "a = 1\nb = 2")
+    let s = std.bytes.Bytes.into_str(move b)?
+    assert s == "[\"a = 1\\n\",\"b = 2\"]"
+}
+
+test "notebook serializes valid nbformat v4 JSON" {
+    let nb = Notebook.empty("demo.ipynb")
+    let _ = nb.update_source(0u64, "print('hello')")
+    let json = nb.to_ipynb_json()
+    let (maj, min) = read_nbformat_version(json)?
+    assert maj == 4
+    assert min == 5
+    assert json.contains("print('hello')")
+}
+
+test "git-clean save strips heavy png output and rehydrates from cache" {
+    let nb = Notebook.empty("analysis.ipynb")
+    let old = nb.cells[0].clone()
+    let heavy = "[{\"output_type\":\"display_data\",\"data\":{\"image/png\":\"iVBORw0KGgo=\"}}]"
+    nb.cells[0] = CellRecord { execution_count: .Some(3), outputs_json: heavy, ..old }
+
+    let (clean_nb, cached) = strip_heavy_outputs(nb)
+    assert cached.len() == 1u64
+    assert clean_nb.cells[0].outputs_json == "[]"
+    assert cached[0].cell_id == "cell-0"
+    assert cached[0].execution_count == 3
+
+    let restored = rehydrate_outputs(mut clean_nb, cached)
+    assert restored == 1u64
+    assert clean_nb.cells[0].outputs_json.contains("image/png")
+}

@@ -1,0 +1,154 @@
+namespace bloody_jupyter.jupyter.kernelspec
+
+// Discovers Jupyter kernelspecs from standard platform paths and supports direct
+// Python virtual environment invocation via `--python <path>`.
+
+@derive(std.Json)
+pub struct KernelSpec {
+    pub name: str
+    pub display_name: str
+    pub language: str = "python"
+    pub argv: Vec<str>
+    pub resource_dir: str = ""
+}
+
+@derive(std.Json)
+pub struct ConnectionConfig {
+    pub shell_port: u16
+    pub iopub_port: u16
+    pub stdin_port: u16
+    pub control_port: u16
+    pub hb_port: u16
+    pub ip: str = "127.0.0.1"
+    pub key: str
+    pub transport: str = "tcp"
+    pub signature_scheme: str = "hmac-sha256"
+    pub kernel_name: str = "python3"
+}
+
+pub fn ConnectionConfig.endpoint(cfg: ConnectionConfig, port: u16) -> str {
+    "${cfg.transport}://${cfg.ip}:$port"
+}
+
+pub fn ConnectionConfig.to_json(cfg: ConnectionConfig) -> str {
+    std.json.encode(cfg)
+}
+
+// Return platform-appropriate candidate directories where Jupyter stores `kernels/<name>/kernel.json`.
+pub fn default_kernelspec_dirs() -> Vec<str> needs { std.sys.Env } {
+    let dirs: Vec<str> = Vec.new()
+
+    if std.sys.Env.var("APPDATA") is .Some(appdata) {
+        dirs.push(std.path.join(appdata, "jupyter/kernels"))
+    }
+    if std.sys.Env.var("LOCALAPPDATA") is .Some(local_app) {
+        dirs.push(std.path.join(local_app, "Programs/Python/Python314/share/jupyter/kernels"))
+        dirs.push(std.path.join(local_app, "Programs/Python/Python313/share/jupyter/kernels"))
+        dirs.push(std.path.join(local_app, "Programs/Python/Python312/share/jupyter/kernels"))
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        dirs.push(std.path.join(home, ".local/share/jupyter/kernels"))
+        dirs.push(std.path.join(home, "Library/Jupyter/kernels"))
+    }
+    if std.sys.Env.var("VIRTUAL_ENV") is .Some(venv) {
+        dirs.push(std.path.join(venv, "share/jupyter/kernels"))
+    }
+    if std.sys.Env.var("CONDA_PREFIX") is .Some(conda) {
+        dirs.push(std.path.join(conda, "share/jupyter/kernels"))
+    }
+    dirs.push("/usr/local/share/jupyter/kernels")
+    dirs.push("/usr/share/jupyter/kernels")
+    dirs
+}
+
+// Build a KernelSpec directly from a Python executable path (`--python <path>`).
+pub fn from_python_path(python_path: str) -> KernelSpec {
+    let argv: Vec<str> = Vec.new()
+    argv.push(python_path.clone())
+    argv.push("-m")
+    argv.push("ipykernel_launcher")
+    argv.push("-f")
+    argv.push("{connection_file}")
+    KernelSpec {
+        name: "python-custom",
+        display_name: "Python ($python_path)",
+        language: "python",
+        argv: move argv,
+        resource_dir: "",
+    }
+}
+
+// Substitute `{connection_file}` placeholder inside a kernelspec's argv.
+pub fn resolve_argv(spec: KernelSpec, connection_file: str) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(spec.argv.len())
+    for arg in spec.argv {
+        out.push(arg.replace("{connection_file}", connection_file))
+    }
+    out
+}
+
+// Scan standard kernelspec directories and return discovered kernels.
+pub fn discover_kernels() -> Vec<KernelSpec> needs { std.sys.Env, std.sys.Fs } {
+    let found: Vec<KernelSpec> = Vec.new()
+    let dirs = default_kernelspec_dirs()
+    for dir in dirs {
+        if !(std.sys.Fs.exists(dir) ?? false) {
+            continue
+        }
+        let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => Vec.new() }
+        for entry in entries {
+            let spec_dir = std.path.join(dir, entry.name)
+            let spec_file = std.path.join(spec_dir, "kernel.json")
+            if !(std.sys.Fs.exists(spec_file) ?? false) {
+                continue
+            }
+            let raw = try { std.sys.Fs.read_text(spec_file)? } catch {
+                std.sys.IoError { .. } => "",
+                std.Malformed { .. } => "",
+            }
+            if raw.is_empty() {
+                continue
+            }
+            let argv: Vec<str> = Vec.new()
+            argv.push("python")
+            argv.push("-m")
+            argv.push("ipykernel_launcher")
+            argv.push("-f")
+            argv.push("{connection_file}")
+            found.push(KernelSpec {
+                name: entry.name.clone(),
+                display_name: entry.name.clone(),
+                language: "python",
+                argv: move argv,
+                resource_dir: move spec_dir,
+            })
+        }
+    }
+    found
+}
+
+// Persist a Jupyter kernel connection file JSON to disk.
+pub fn write_connection_file(path: str, cfg: ConnectionConfig) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, cfg.to_json())?
+}
+
+test "from_python_path replaces connection_file placeholder" {
+    let spec = from_python_path("C:/venv/Scripts/python.exe")
+    let argv = resolve_argv(spec, "C:/tmp/conn.json")
+    assert argv.len() == 5u64
+    assert argv[0] == "C:/venv/Scripts/python.exe"
+    assert argv[4] == "C:/tmp/conn.json"
+}
+
+test "connection config formats tcp endpoint" {
+    let cfg = ConnectionConfig {
+        shell_port: 5555u16,
+        iopub_port: 5556u16,
+        stdin_port: 5557u16,
+        control_port: 5558u16,
+        hb_port: 5559u16,
+        key: "abc123",
+    }
+    assert cfg.endpoint(cfg.shell_port) == "tcp://127.0.0.1:5555"
+    assert cfg.to_json().contains("hmac-sha256")
+}

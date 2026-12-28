@@ -1,0 +1,312 @@
+namespace bloody_jupyter.session
+
+// Execution queue, cell state machine, and output buffer guardrails.
+// Ensures runaway kernel stdout/stderr cannot exhaust memory in the native client.
+
+pub const DEFAULT_MAX_OUTPUT_BYTES: u64 = 1048576u64 // 1 MiB per cell guardrail
+pub const DEFAULT_MAX_QUEUE_DEPTH: u64 = 256u64
+
+@derive(Copy, Eq, Show)
+pub enum KernelState {
+    Disconnected,
+    Starting,
+    Idle,
+    Busy,
+    Restarting,
+    Dead,
+}
+
+@derive(Copy, Eq, Show)
+pub enum CellState {
+    Idle,
+    Queued,
+    Running,
+    Done,
+    Failed,
+}
+
+pub struct ExecRequest {
+    pub cell_index: u64
+    pub msg_id: str
+    pub code: str
+}
+
+pub struct OutputBuffer {
+    pub bytes: std.bytes.Bytes
+    pub max_bytes: u64 = DEFAULT_MAX_OUTPUT_BYTES
+    pub truncated: bool = false
+}
+
+pub fn OutputBuffer.new(max_bytes: u64) -> OutputBuffer {
+    OutputBuffer {
+        bytes: std.bytes.Bytes.new(),
+        max_bytes,
+        truncated: false,
+    }
+}
+
+// Append stream output while enforcing the byte ceiling so huge prints don't OOM the UI.
+pub fn OutputBuffer.push_chunk(mut buf: OutputBuffer, chunk: str) -> bool {
+    if buf.truncated {
+        return false
+    }
+    let avail = if buf.bytes.len() >= buf.max_bytes {
+        0u64
+    } else {
+        buf.max_bytes - buf.bytes.len()
+    }
+    if avail == 0u64 {
+        buf.truncated = true
+        return false
+    }
+    if chunk.len() <= avail {
+        buf.bytes.push_str(chunk)
+        true
+    } else {
+        let safe_end = chunk.floor_char_boundary(avail)
+        if safe_end > 0u64 {
+            buf.bytes.push_str(chunk[0..safe_end])
+        }
+        buf.truncated = true
+        false
+    }
+}
+
+pub fn OutputBuffer.clear(mut buf: OutputBuffer) {
+    buf.bytes.clear()
+    buf.truncated = false
+}
+
+pub fn OutputBuffer.as_text(buf: OutputBuffer) -> str {
+    std.text.from_utf8_lossy(buf.bytes.view_of())
+}
+
+pub struct Session {
+    pub notebook: bloody_jupyter.jupyter.ipynb.Notebook
+    pub kernel_state: KernelState = .Disconnected
+    pub kernel_name: str = "python3"
+    pub python_path: Option<str> = .None
+    pub session_id: str = "bloody-session-1"
+    pub next_msg_seq: u64 = 1u64
+    pub execution_count: i64 = 0
+    pub clean_save: bool = false
+    pub queue: Vec<ExecRequest>
+    pub cell_states: Vec<CellState>
+    pub cell_durations_ms: Vec<Option<u64>>
+    pub output_guard: OutputBuffer
+}
+
+pub fn Session.new(
+    move notebook: bloody_jupyter.jupyter.ipynb.Notebook,
+    move kernel_name: str,
+    move python_path: Option<str>,
+) -> Session {
+    let cell_count = notebook.cells.len()
+    let cell_states: Vec<CellState> = Vec.with_capacity(cell_count)
+    let cell_durations_ms: Vec<Option<u64>> = Vec.with_capacity(cell_count)
+    for _ in 0..cell_count {
+        cell_states.push(CellState.Idle)
+        cell_durations_ms.push(.None)
+    }
+    Session {
+        notebook: move notebook,
+        kernel_state: .Disconnected,
+        kernel_name: move kernel_name,
+        python_path: move python_path,
+        session_id: "bloody-session-1",
+        next_msg_seq: 1u64,
+        execution_count: 0,
+        clean_save: false,
+        queue: Vec.new(),
+        cell_states: move cell_states,
+        cell_durations_ms: move cell_durations_ms,
+        output_guard: OutputBuffer.new(DEFAULT_MAX_OUTPUT_BYTES),
+    }
+}
+
+pub fn Session.next_msg_id(mut s: Session) -> str {
+    let id = "bj-${s.next_msg_seq}"
+    s.next_msg_seq = s.next_msg_seq + 1u64
+    id
+}
+
+pub fn Session.enqueue_cell(mut s: Session, cell_index: u64) -> Option<str> {
+    if cell_index >= s.notebook.cells.len() {
+        return .None
+    }
+    if s.queue.len() >= DEFAULT_MAX_QUEUE_DEPTH {
+        return .None
+    }
+    let msg_id = s.next_msg_id()
+    let code = s.notebook.cells[cell_index].source.clone()
+    s.queue.push(ExecRequest {
+        cell_index,
+        msg_id: msg_id.clone(),
+        code: code.clone(),
+    })
+    if cell_index < s.cell_states.len() {
+        s.cell_states[cell_index] = CellState.Queued
+    }
+    .Some(msg_id)
+}
+
+// Pop the next queued execution request in FIFO order.
+pub fn Session.pop_next_request(mut s: Session) -> Option<ExecRequest> {
+    if s.queue.is_empty() {
+        return .None
+    }
+    let first = s.queue[0].clone()
+    let rest: Vec<ExecRequest> = Vec.with_capacity(s.queue.len() - 1u64)
+    for i in 1..s.queue.len() {
+        rest.push(s.queue[i].clone())
+    }
+    s.queue = move rest
+    if first.cell_index < s.cell_states.len() {
+        s.cell_states[first.cell_index] = CellState.Running
+    }
+    s.kernel_state = .Busy
+    .Some(first)
+}
+
+pub fn Session.mark_cell_finished(mut s: Session, cell_index: u64, ok: bool, exec_count: i64) {
+    s.mark_cell_finished_timed(cell_index, ok, exec_count, .None)
+}
+
+pub fn Session.mark_cell_finished_timed(
+    mut s: Session,
+    cell_index: u64,
+    ok: bool,
+    exec_count: i64,
+    duration_ms: Option<u64>,
+) {
+    if cell_index < s.cell_states.len() {
+        s.cell_states[cell_index] = if ok { CellState.Done } else { CellState.Failed }
+    }
+    if cell_index < s.cell_durations_ms.len() {
+        s.cell_durations_ms[cell_index] = duration_ms
+    }
+    if cell_index < s.notebook.cells.len() {
+        let old = s.notebook.cells[cell_index].clone()
+        s.notebook.cells[cell_index] = bloody_jupyter.jupyter.ipynb.CellRecord {
+            execution_count: .Some(exec_count),
+            ..old
+        }
+        s.notebook.dirty = true
+    }
+    s.execution_count = exec_count
+    if s.queue.is_empty() {
+        s.kernel_state = .Idle
+    }
+}
+
+// Enqueue all cells strictly above `cell_index` ("Run All Above").
+pub fn Session.enqueue_above(mut s: Session, cell_index: u64) -> u64 {
+    let limit = if cell_index < s.notebook.cells.len() { cell_index } else { s.notebook.cells.len() }
+    let count: u64 = 0u64
+    for i in 0..limit {
+        if s.enqueue_cell(i).is_some() {
+            count = count + 1u64
+        }
+    }
+    count
+}
+
+// Enqueue `cell_index` and every cell below it ("Run All Below").
+pub fn Session.enqueue_below(mut s: Session, cell_index: u64) -> u64 {
+    let n = s.notebook.cells.len()
+    if cell_index >= n {
+        return 0u64
+    }
+    let count: u64 = 0u64
+    for i in cell_index..n {
+        if s.enqueue_cell(i).is_some() {
+            count = count + 1u64
+        }
+    }
+    count
+}
+
+// Multi-tab session registry sharing a single native OS window process.
+pub struct TabManager {
+    pub tabs: Vec<Session>
+    pub active_index: u64 = 0u64
+}
+
+pub fn TabManager.new(move first: Session) -> TabManager {
+    let tabs: Vec<Session> = Vec.new()
+    tabs.push(move first)
+    TabManager { tabs: move tabs, active_index: 0u64 }
+}
+
+pub fn TabManager.open_tab(mut mgr: TabManager, move sess: Session) -> u64 {
+    let idx = mgr.tabs.len()
+    mgr.tabs.push(move sess)
+    mgr.active_index = idx
+    idx
+}
+
+pub fn TabManager.switch_to(mut mgr: TabManager, index: u64) -> bool {
+    if index >= mgr.tabs.len() {
+        return false
+    }
+    mgr.active_index = index
+    true
+}
+
+test "output buffer truncates cleanly at guardrail limit" {
+    let buf = OutputBuffer.new(8u64)
+    assert buf.push_chunk("hello") == true
+    assert buf.truncated == false
+    assert buf.push_chunk("world!") == false
+    assert buf.truncated == true
+    assert buf.as_text() == "hellowor"
+}
+
+test "session queues and dequeues cells FIFO" {
+    let nb = bloody_jupyter.jupyter.ipynb.Notebook.empty("test.ipynb")
+    let _ = nb.update_source(0u64, "1 + 1")
+    nb.add_cell(0u64, "cell-1", "code")
+    let _ = nb.update_source(1u64, "2 + 2")
+
+    let s = Session.new(move nb, "python3", .None)
+    let id0 = s.enqueue_cell(0u64)
+    let id1 = s.enqueue_cell(1u64)
+    assert id0.is_some()
+    assert id1.is_some()
+    assert s.cell_states[0] == CellState.Queued
+
+    let req0 = s.pop_next_request()
+    assert req0.is_some()
+    assert s.kernel_state == KernelState.Busy
+    assert s.cell_states[0] == CellState.Running
+
+    s.mark_cell_finished(0u64, true, 1)
+    assert s.cell_states[0] == CellState.Done
+    assert s.kernel_state == KernelState.Busy
+
+    let req1 = s.pop_next_request()
+    assert req1.is_some()
+    s.mark_cell_finished_timed(1u64, true, 2, .Some(142u64))
+    assert s.kernel_state == KernelState.Idle
+    assert s.cell_durations_ms[1] == .Some(142u64)
+}
+
+test "session enqueue_above, enqueue_below, and multi-tab manager" {
+    let nb = bloody_jupyter.jupyter.ipynb.Notebook.empty("a.ipynb")
+    nb.add_cell(0u64, "cell-1", "code")
+    nb.add_cell(1u64, "cell-2", "code")
+    let s1 = Session.new(move nb, "python3", .None)
+    let queued_below = s1.enqueue_below(1u64)
+    assert queued_below == 2u64
+    let queued_above = s1.enqueue_above(1u64)
+    assert queued_above == 1u64
+
+    let nb2 = bloody_jupyter.jupyter.ipynb.Notebook.empty("b.ipynb")
+    let s2 = Session.new(move nb2, "python3", .None)
+    let mgr = TabManager.new(move s1)
+    let idx = mgr.open_tab(move s2)
+    assert idx == 1u64
+    assert mgr.active_index == 1u64
+    assert mgr.switch_to(0u64) == true
+    assert mgr.active_index == 0u64
+}

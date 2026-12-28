@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Bloody Jupyter</title>
+  <link rel="stylesheet" href="theme.css" />
+  <style id="bj-user-css"></style>
+</head>
+<body class="mode-command">
+  <header class="bj-toolbar" role="banner">
+    <div class="bj-brand">
+      <span class="bj-dot" id="bj-kernel-dot" title="Kernel status"></span>
+      <span class="bj-title" id="bj-doc-title">untitled.ipynb</span>
+      <span class="bj-dirty" id="bj-dirty-indicator" hidden aria-label="Unsaved changes"></span>
+    </div>
+    <nav class="bj-actions" aria-label="Notebook actions">
+      <button type="button" id="bj-btn-run" title="Run cell (Shift+Enter)">
+        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M4 3l9 5-9 5V3z"/></svg>
+        Run
+      </button>
+      <button type="button" id="bj-btn-run-above" title="Run all above">
+        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M8 13V4M4 8l4-4 4 4"/></svg>
+        Above
+      </button>
+      <button type="button" id="bj-btn-run-below" title="Run all below">
+        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M8 3v9M4 8l4 4 4-4"/></svg>
+        Below
+      </button>
+      <button type="button" id="bj-btn-add" title="Insert cell below (B)">
+        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg>
+        Cell
+      </button>
+      <button type="button" id="bj-btn-interrupt" title="Interrupt kernel">
+        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="4" y="4" width="8" height="8" rx="1"/></svg>
+        Stop
+      </button>
+      <button type="button" id="bj-btn-restart" title="Restart kernel">
+        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.5-3.6L13 6M13 2v4H9"/></svg>
+        Restart
+      </button>
+      <button type="button" id="bj-btn-clean-save" title="Toggle Git-Clean save (strip heavy outputs to .bloody-cache.sqlite)" aria-pressed="false">
+        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M3 3h10v10H3zM6 8h4"/></svg>
+        Clean
+      </button>
+      <button type="button" id="bj-btn-save" title="Save notebook (Ctrl+S)">
+        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M3 3h8l2 2v8H3V3zM5 3v4h6V3M5 13v-4h6v4"/></svg>
+        Save
+      </button>
+      <button type="button" id="bj-btn-vars" title="Toggle Variable Inspector (Ctrl+Shift+V)" aria-pressed="false">
+        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M2 4h12M2 8h8M2 12h10"/></svg>
+        Vars
+      </button>
+      <button type="button" id="bj-btn-palette" title="Command Palette (Ctrl+Shift+P)">
+        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="7" cy="7" r="4"/><path d="M10.5 10.5L13.5 13.5"/></svg>
+      </button>
+      <span class="bj-kernel-badge" id="bj-kernel-badge">python3</span>
+    </nav>
+  </header>
+
+  <nav id="bj-tabs" class="bj-tabs" aria-label="Open notebooks">
+    <div id="bj-tab-list" class="bj-tab-list"></div>
+    <button type="button" id="bj-tab-new" class="bj-tab-new" title="Open new notebook tab">
+      <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg>
+    </button>
+  </nav>
+
+  <div class="bj-workspace">
+    <main id="bj-cells" class="bj-cells" role="main" aria-label="Notebook cells"></main>
+
+    <aside id="bj-var-drawer" class="bj-drawer" aria-label="Variable Inspector" hidden>
+      <div class="bj-drawer-head">
+        <span>Variables</span>
+        <div class="bj-drawer-tools">
+          <button type="button" id="bj-vars-refresh" title="Refresh variables">
+            <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.5-3.6L13 6M13 2v4H9"/></svg>
+          </button>
+          <button type="button" id="bj-vars-close" title="Close (Ctrl+Shift+V)">
+            <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+          </button>
+        </div>
+      </div>
+      <div id="bj-var-body" class="bj-var-body"></div>
+    </aside>
+  </div>
+
+  <footer class="bj-statusbar" role="status">
+    <span id="bj-mode-label">COMMAND</span>
+    <span id="bj-status-msg">Ready · zero HTTP · native ZMQ</span>
+    <span id="bj-cell-count">0 cells</span>
+  </footer>
+
+  <div id="bj-palette-backdrop" class="bj-palette-backdrop" hidden>
+    <div class="bj-palette" role="dialog" aria-modal="true" aria-label="Command Palette">
+      <input id="bj-palette-input" class="bj-palette-input" type="text" placeholder="Type a command..." autocomplete="off" />
+      <ul id="bj-palette-list" class="bj-palette-list" role="listbox"></ul>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

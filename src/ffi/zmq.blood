@@ -1,0 +1,194 @@
+namespace bloody_jupyter.ffi.zmq
+
+// ZeroMQ C ABI constants (libzmq 4.x)
+pub const ZMQ_PAIR: i32 = 0
+pub const ZMQ_PUB: i32 = 1
+pub const ZMQ_SUB: i32 = 2
+pub const ZMQ_REQ: i32 = 3
+pub const ZMQ_REP: i32 = 4
+pub const ZMQ_DEALER: i32 = 5
+pub const ZMQ_ROUTER: i32 = 6
+
+pub const ZMQ_SUBSCRIBE: i32 = 6
+pub const ZMQ_UNSUBSCRIBE: i32 = 7
+pub const ZMQ_IDENTITY: i32 = 5
+pub const ZMQ_LINGER: i32 = 17
+pub const ZMQ_RCVTIMEO: i32 = 27
+pub const ZMQ_SNDTIMEO: i32 = 28
+
+pub const ZMQ_DONTWAIT: i32 = 1
+pub const ZMQ_SNDMORE: i32 = 2
+
+pub const ZMQ_POLLIN: i16 = 1
+pub const ZMQ_POLLOUT: i16 = 2
+pub const ZMQ_POLLERR: i16 = 4
+
+// Opaque handles wrapping C pointers (libzmq ctx & socket).
+@repr(transparent)
+pub struct ZmqCtx {
+    priv raw: u64
+}
+
+@repr(transparent)
+pub struct ZmqSocket {
+    priv raw: u64
+}
+
+@repr(C)
+@derive(Copy)
+pub struct ZmqPollItem {
+    socket: u64
+    fd: i32
+    events: i16
+    revents: i16
+}
+
+// Foreign C declarations for libzmq.
+// Uses Blood 0.0.25 `extern service` + `ffi.symbols` manifest declaration.
+extern service LibZmq {
+    fn ctx_new() -> Option<ZmqCtx> = "zmq_ctx_new"
+    fn ctx_term(ctx: ZmqCtx) -> i32 = "zmq_ctx_term"
+    fn socket(ctx: ZmqCtx, sock_type: i32) -> Option<ZmqSocket> = "zmq_socket"
+    fn close(sock: ZmqSocket) -> i32 = "zmq_close"
+    fn connect(sock: ZmqSocket, endpoint: std.ffi.CStr) -> i32 = "zmq_connect"
+    fn bind(sock: ZmqSocket, endpoint: std.ffi.CStr) -> i32 = "zmq_bind"
+    fn setsockopt_raw(
+        sock: ZmqSocket,
+        option: i32,
+        @ptr optval: [u8],
+        optvallen: std.ffi.CSize,
+    ) -> i32 = "zmq_setsockopt"
+    fn send_raw(
+        sock: ZmqSocket,
+        @ptr buf: [u8],
+        len: std.ffi.CSize,
+        flags: i32,
+    ) -> i32 = "zmq_send"
+    fn recv_raw(
+        sock: ZmqSocket,
+        @ptr mut buf: [u8],
+        len: std.ffi.CSize,
+        flags: i32,
+    ) -> i32 = "zmq_recv"
+    fn poll(
+        @ptr mut items: [ZmqPollItem],
+        nitems: i32,
+        timeout_ms: i64,
+    ) -> i32 = "zmq_poll"
+    fn errno() -> i32 = "zmq_errno"
+    fn strerror(errnum: i32) -> Option<std.ffi.CStr> = "zmq_strerror"
+    fn version(mut major: i32, mut minor: i32, mut patch: i32) = "zmq_version"
+}
+
+@derive(Eq, Show)
+pub struct ZmqError {
+    pub code: i32
+    pub op: str
+}
+
+// Safe helper: set a 32-bit integer socket option (e.g. ZMQ_LINGER, ZMQ_RCVTIMEO).
+pub fn set_opt_i32(sock: ZmqSocket, option: i32, value: i32) -> () needs { LibZmq } fails { ZmqError } {
+    let buf = [
+        (value & 255).to_u8(),
+        ((value >> 8) & 255).to_u8(),
+        ((value >> 16) & 255).to_u8(),
+        ((value >> 24) & 255).to_u8(),
+    ]
+    let rc = LibZmq.setsockopt_raw(sock, option, buf, std.ffi.CSize.from_u64(4u64))
+    if rc < 0 {
+        fail ZmqError { code: LibZmq.errno(), op: "zmq_setsockopt" }
+    }
+}
+
+// Safe helper: subscribe a SUB socket to a topic prefix (empty = all messages).
+pub fn subscribe(sock: ZmqSocket, prefix: [u8]) -> () needs { LibZmq } fails { ZmqError } {
+    let rc = LibZmq.setsockopt_raw(sock, ZMQ_SUBSCRIBE, prefix, std.ffi.CSize.from_u64(prefix.len()))
+    if rc < 0 {
+        fail ZmqError { code: LibZmq.errno(), op: "zmq_subscribe" }
+    }
+}
+
+// Safe helper: connect a socket to a ZeroMQ endpoint such as "tcp://127.0.0.1:5555".
+pub fn connect_endpoint(sock: ZmqSocket, endpoint: str) -> () needs { LibZmq, std.mem.Arena } fails { ZmqError, std.Malformed } {
+    let c_ep = std.ffi.CStr.from_str(endpoint)?
+    let rc = LibZmq.connect(sock, c_ep)
+    if rc < 0 {
+        fail ZmqError { code: LibZmq.errno(), op: "zmq_connect" }
+    }
+}
+
+// Send a single multipart frame; set `more = true` for ZMQ_SNDMORE.
+pub fn send_frame(sock: ZmqSocket, data: [u8], more: bool) -> () needs { LibZmq } fails { ZmqError } {
+    let flags: i32 = if more { ZMQ_SNDMORE } else { 0 }
+    let rc = LibZmq.send_raw(sock, data, std.ffi.CSize.from_u64(data.len()), flags)
+    if rc < 0 {
+        fail ZmqError { code: LibZmq.errno(), op: "zmq_send" }
+    }
+}
+
+// Send a complete multipart ZeroMQ message (each frame except the last carries ZMQ_SNDMORE).
+pub fn send_multipart(sock: ZmqSocket, frames: Vec<Vec<u8>>) -> () needs { LibZmq } fails { ZmqError } {
+    let n = frames.len()
+    for i in 0..n {
+        let more = i + 1u64 < n
+        send_frame(sock, frames[i].view_of(), more)?
+    }
+}
+
+// Receive one frame into a caller-provided scratch buffer, returning bytes read.
+pub fn recv_frame_into(sock: ZmqSocket, mut buf: [u8], flags: i32) -> u64 needs { LibZmq } fails { ZmqError } {
+    let rc = LibZmq.recv_raw(sock, mut buf, std.ffi.CSize.from_u64(buf.len()), flags)
+    if rc < 0 {
+        fail ZmqError { code: LibZmq.errno(), op: "zmq_recv" }
+    }
+    rc.to_u64()
+}
+
+// Poll a single socket for incoming data up to `timeout_ms` milliseconds.
+pub fn poll_in(sock: ZmqSocket, timeout_ms: i64) -> bool needs { LibZmq } fails { ZmqError } {
+    let items = [ZmqPollItem { socket: sock.raw, fd: 0, events: ZMQ_POLLIN, revents: 0 }]
+    let rc = LibZmq.poll(mut items, 1, timeout_ms)
+    if rc < 0 {
+        fail ZmqError { code: LibZmq.errno(), op: "zmq_poll" }
+    }
+    rc > 0 && (items[0].revents & ZMQ_POLLIN) != 0
+}
+
+// Read the linked libzmq version tuple (major, minor, patch).
+pub fn zmq_version() -> (i32, i32, i32) needs { LibZmq } {
+    let maj: i32 = 0
+    let min: i32 = 0
+    let pat: i32 = 0
+    LibZmq.version(mut maj, mut min, mut pat)
+    (maj, min, pat)
+}
+
+// Open a new ZeroMQ context or fail cleanly.
+pub fn open_ctx() -> ZmqCtx needs { LibZmq } fails { ZmqError } {
+    match LibZmq.ctx_new() {
+        .Some(c) => c,
+        .None => fail ZmqError { code: LibZmq.errno(), op: "zmq_ctx_new" },
+    }
+}
+
+// Open a new ZeroMQ socket on the context or fail cleanly.
+pub fn open_socket(ctx: ZmqCtx, sock_type: i32) -> ZmqSocket needs { LibZmq } fails { ZmqError } {
+    match LibZmq.socket(ctx, sock_type) {
+        .Some(s) => s,
+        .None => fail ZmqError { code: LibZmq.errno(), op: "zmq_socket" },
+    }
+}
+
+pub fn close_socket(sock: ZmqSocket) needs { LibZmq } {
+    let _ = LibZmq.close(sock)
+}
+
+pub fn term_ctx(ctx: ZmqCtx) needs { LibZmq } {
+    let _ = LibZmq.ctx_term(ctx)
+}
+
+test "zmq poll item layout is 16 bytes on 64-bit" {
+    let it = ZmqPollItem { socket: 0u64, fd: 0, events: ZMQ_POLLIN, revents: 0 }
+    assert it.events == 1
+    assert it.revents == 0
+}

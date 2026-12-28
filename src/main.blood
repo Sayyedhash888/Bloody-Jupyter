@@ -1,0 +1,123 @@
+namespace bloody_jupyter
+
+// CLI entry point:
+//   bloody jupyter [file.ipynb] [--kernel <name>] [--python <path>] [--clean-save] [--list-kernels] [--help]
+
+pub struct CliArgs {
+    pub notebook_path: Option<str> = .None
+    pub kernel_name: str = "python3"
+    pub python_path: Option<str> = .None
+    pub clean_save: bool = false
+    pub list_kernels: bool = false
+    pub show_help: bool = false
+}
+
+pub fn parse_args(raw: Vec<str>) -> CliArgs {
+    let args = CliArgs {}
+    let n = raw.len()
+    let i: u64 = 0u64
+
+    // Allow optional leading `jupyter` subcommand (`bloody jupyter ...`).
+    if i < n && raw[i] == "jupyter" {
+        i = i + 1u64
+    }
+
+    while i < n {
+        let tok = raw[i].clone()
+        if tok == "--help" || tok == "-h" {
+            args.show_help = true
+            i = i + 1u64
+        } else if tok == "--clean-save" {
+            args.clean_save = true
+            i = i + 1u64
+        } else if tok == "--list-kernels" {
+            args.list_kernels = true
+            i = i + 1u64
+        } else if tok == "--kernel" && i + 1u64 < n {
+            args.kernel_name = raw[i + 1u64].clone()
+            i = i + 2u64
+        } else if tok == "--python" && i + 1u64 < n {
+            args.python_path = .Some(raw[i + 1u64].clone())
+            i = i + 2u64
+        } else if !tok.starts_with("-") && args.notebook_path.is_none() {
+            args.notebook_path = .Some(move tok)
+            i = i + 1u64
+        } else {
+            i = i + 1u64
+        }
+    }
+    args
+}
+
+pub fn usage_lines() -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("Bloody Jupyter (bloody-jupyter 0.1.0)\n")
+    b.push_str("Ultra-lightweight native Jupyter client written in Blood.\n\n")
+    b.push_str("Usage:\n")
+    b.push_str("  bloody jupyter [file.ipynb] [--kernel <name>] [--python <path>] [--clean-save]\n")
+    b.push_str("  bloody jupyter --list-kernels\n")
+    b.push_str("  bloody jupyter --help\n")
+    std.bytes.Bytes.into_str(move b) ?? ""
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let cli = parse_args(std.os.args())
+
+        if cli.show_help {
+            let _ = try { std.sys.Stdio.write_out(usage_lines())? } catch { std.sys.IoError { .. } => () }
+            return 0u8
+        }
+
+        if cli.list_kernels {
+            let specs = bloody_jupyter.jupyter.kernelspec.discover_kernels()
+            if specs.is_empty() {
+                let _ = try { std.sys.Stdio.write_out("No Jupyter kernelspecs found.\n")? } catch { std.sys.IoError { .. } => () }
+            } else {
+                for sp in specs {
+                    let line = "${sp.name}\t${sp.resource_dir}\n"
+                    let _ = try { std.sys.Stdio.write_out(line)? } catch { std.sys.IoError { .. } => () }
+                }
+            }
+            return 0u8
+        }
+
+        let nb_path = cli.notebook_path ?? "untitled.ipynb"
+        let nb = if (std.sys.Fs.exists(nb_path) ?? false) {
+            try {
+                bloody_jupyter.jupyter.ipynb.load_notebook(nb_path)?
+            } catch {
+                std.sys.IoError { .. } => bloody_jupyter.jupyter.ipynb.Notebook.empty(nb_path),
+                std.Malformed { .. } => bloody_jupyter.jupyter.ipynb.Notebook.empty(nb_path),
+                std.json.Bad { .. } => bloody_jupyter.jupyter.ipynb.Notebook.empty(nb_path),
+            }
+        } else {
+            bloody_jupyter.jupyter.ipynb.Notebook.empty(nb_path)
+        }
+
+        let kernel_display = cli.kernel_name.clone()
+        let sess = bloody_jupyter.session.Session.new(move nb, move cli.kernel_name, move cli.python_path)
+        sess.clean_save = cli.clean_save
+        let _active = sess
+        let msg = "Bloody Jupyter ready for '$nb_path' (kernel: $kernel_display)\n"
+        let _ = try { std.sys.Stdio.write_out(msg)? } catch { std.sys.IoError { .. } => () }
+        0u8
+    }
+}
+
+test "parse_args handles subcommand, file, kernel, and python flags" {
+    let raw: Vec<str> = Vec.new()
+    raw.push("jupyter")
+    raw.push("analysis.ipynb")
+    raw.push("--kernel")
+    raw.push("julia-1.10")
+    raw.push("--python")
+    raw.push("/opt/venv/bin/python")
+    raw.push("--clean-save")
+    let parsed = parse_args(raw)
+    assert parsed.notebook_path == .Some("analysis.ipynb")
+    assert parsed.kernel_name == "julia-1.10"
+    assert parsed.python_path == .Some("/opt/venv/bin/python")
+    assert parsed.clean_save == true
+    assert parsed.show_help == false
+}

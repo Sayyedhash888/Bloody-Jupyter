@@ -1,0 +1,17 @@
+.blood/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.smoke-venv/
+*.exe
+*.dll
+*.so
+*.dylib
+*.o
+*.obj
+*.pdb
+*.lib
+*.exp
+.bloody-cache.sqlite

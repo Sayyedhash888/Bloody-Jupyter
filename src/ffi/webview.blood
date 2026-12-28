@@ -1,0 +1,125 @@
+namespace bloody_jupyter.ffi.webview
+
+// Native OS webview window (WebView2 on Windows, WebKitGTK on Linux, WKWebView on macOS).
+// Zero HTTP server, zero localhost ports, zero Electron/Chromium wrapper.
+
+pub const WEBVIEW_HINT_NONE: i32 = 0
+pub const WEBVIEW_HINT_MIN: i32 = 1
+pub const WEBVIEW_HINT_MAX: i32 = 2
+pub const WEBVIEW_HINT_FIXED: i32 = 3
+
+@repr(transparent)
+pub struct WebView {
+    priv raw: u64
+}
+
+@repr(C)
+@derive(Copy)
+pub struct WebViewVersion {
+    major: u32
+    minor: u32
+    patch: u32
+}
+
+// Foreign C declarations for the native webview C ABI.
+extern service LibWebView {
+    fn create(debug: i32, window: Option<std.ffi.Ptr<u8>>) -> Option<WebView> = "webview_create"
+    fn destroy(w: WebView) -> i32 = "webview_destroy"
+    fn run(w: WebView) -> i32 = "webview_run"
+    fn terminate(w: WebView) -> i32 = "webview_terminate"
+    fn set_title(w: WebView, title: std.ffi.CStr) -> i32 = "webview_set_title"
+    fn set_size(w: WebView, width: i32, height: i32, hints: i32) -> i32 = "webview_set_size"
+    fn navigate(w: WebView, url: std.ffi.CStr) -> i32 = "webview_navigate"
+    fn set_html(w: WebView, html: std.ffi.CStr) -> i32 = "webview_set_html"
+    fn init(w: WebView, js: std.ffi.CStr) -> i32 = "webview_init"
+    fn eval(w: WebView, js: std.ffi.CStr) -> i32 = "webview_eval"
+    fn unbind(w: WebView, name: std.ffi.CStr) -> i32 = "webview_unbind"
+    fn return_result(w: WebView, seq: std.ffi.CStr, status: i32, result: std.ffi.CStr) -> i32 = "webview_return"
+    fn version() -> Option<std.ffi.Ptr<WebViewVersion>> = "webview_version"
+}
+
+@derive(Eq, Show)
+pub struct WebViewError {
+    pub code: i32
+    pub op: str
+}
+
+// High-level safe wrapper around a native webview window handle.
+pub fn open_window(title: str, width: i32, height: i32, debug: bool) -> WebView needs { LibWebView, std.mem.Arena } fails { WebViewError, std.Malformed } {
+    let dbg_flag: i32 = if debug { 1 } else { 0 }
+    let w = match LibWebView.create(dbg_flag, .None) {
+        .Some(handle) => handle,
+        .None => fail WebViewError { code: -1, op: "webview_create" },
+    }
+    let c_title = std.ffi.CStr.from_str(title)?
+    let rc_t = LibWebView.set_title(w, c_title)
+    if rc_t < 0 {
+        fail WebViewError { code: rc_t, op: "webview_set_title" }
+    }
+    let rc_s = LibWebView.set_size(w, width, height, WEBVIEW_HINT_NONE)
+    if rc_s < 0 {
+        fail WebViewError { code: rc_s, op: "webview_set_size" }
+    }
+    w
+}
+
+// Load HTML directly into the native webview — no HTTP server or localhost port needed.
+pub fn set_html(w: WebView, html: str) -> () needs { LibWebView, std.mem.Arena } fails { WebViewError, std.Malformed } {
+    let c_html = std.ffi.CStr.from_str(html)?
+    let rc = LibWebView.set_html(w, c_html)
+    if rc < 0 {
+        fail WebViewError { code: rc, op: "webview_set_html" }
+    }
+}
+
+// Evaluate JavaScript inside the running webview (e.g. pushing kernel IOPub output events).
+pub fn eval_js(w: WebView, js: str) -> () needs { LibWebView, std.mem.Arena } fails { WebViewError, std.Malformed } {
+    let c_js = std.ffi.CStr.from_str(js)?
+    let rc = LibWebView.eval(w, c_js)
+    if rc < 0 {
+        fail WebViewError { code: rc, op: "webview_eval" }
+    }
+}
+
+// Inject JS that executes before every page load (used to bootstrap IPC bridge).
+pub fn init_js(w: WebView, js: str) -> () needs { LibWebView, std.mem.Arena } fails { WebViewError, std.Malformed } {
+    let c_js = std.ffi.CStr.from_str(js)?
+    let rc = LibWebView.init(w, c_js)
+    if rc < 0 {
+        fail WebViewError { code: rc, op: "webview_init" }
+    }
+}
+
+// Return an async IPC response from Blood back to a JS `window.<binding>()` promise.
+pub fn reply(w: WebView, seq: str, ok: bool, json_result: str) -> () needs { LibWebView, std.mem.Arena } fails { WebViewError, std.Malformed } {
+    let c_seq = std.ffi.CStr.from_str(seq)?
+    let c_res = std.ffi.CStr.from_str(json_result)?
+    let status: i32 = if ok { 0 } else { 1 }
+    let rc = LibWebView.return_result(w, c_seq, status, c_res)
+    if rc < 0 {
+        fail WebViewError { code: rc, op: "webview_return" }
+    }
+}
+
+pub fn run_event_loop(w: WebView) needs { LibWebView } {
+    let _ = LibWebView.run(w)
+}
+
+pub fn terminate(w: WebView) needs { LibWebView } {
+    let _ = LibWebView.terminate(w)
+}
+
+pub fn destroy(w: WebView) needs { LibWebView } {
+    let _ = LibWebView.destroy(w)
+}
+
+// Build a JS expression to dispatch a structured JSON event to the notebook UI.
+pub fn build_push_event_js(event_json: str) -> str {
+    "window.__bloodyReceive && window.__bloodyReceive($event_json);"
+}
+
+test "build_push_event_js wraps payload" {
+    let js = build_push_event_js("{\"type\":\"status\"}")
+    assert js.starts_with("window.__bloodyReceive")
+    assert js.contains("status")
+}

@@ -1,0 +1,62 @@
+Package {
+    name: "bloody_jupyter"
+    version: "0.1.0"
+    entry: "bloody_jupyter.main"
+    src: "src"
+    ffi: Ffi {
+        symbols: [
+            // libzmq (Jupyter Wire Protocol)
+            "zmq_ctx_new"
+            "zmq_ctx_term"
+            "zmq_socket"
+            "zmq_close"
+            "zmq_connect"
+            "zmq_bind"
+            "zmq_setsockopt"
+            "zmq_send"
+            "zmq_recv"
+            "zmq_msg_init"
+            "zmq_msg_init_size"
+            "zmq_msg_close"
+            "zmq_msg_data"
+            "zmq_msg_size"
+            "zmq_msg_send"
+            "zmq_msg_recv"
+            "zmq_msg_more"
+            "zmq_poll"
+            "zmq_errno"
+            "zmq_strerror"
+            "zmq_version"
+            // native webview (WebView2 on Windows / WebKitGTK on Linux / WKWebView on macOS)
+            "webview_create"
+            "webview_destroy"
+            "webview_run"
+            "webview_terminate"
+            "webview_dispatch"
+            "webview_set_title"
+            "webview_set_size"
+            "webview_navigate"
+            "webview_set_html"
+            "webview_init"
+            "webview_eval"
+            "webview_bind"
+            "webview_unbind"
+            "webview_return"
+            "webview_version"
+            "@indirect"
+        ]
+        common: Link {
+            libs: ["zmq", "webview"]
+        }
+        windows: Link {
+            libs: ["zmq", "webview", "ole32", "comctl32", "shlwapi", "version"]
+        }
+        linux: Link {
+            libs: ["zmq", "webview", "gtk-3", "webkit2gtk-4.1", "stdc++"]
+        }
+        macos: Link {
+            libs: ["zmq", "webview"]
+            frameworks: ["WebKit", "Cocoa"]
+        }
+    }
+}

@@ -1,0 +1,368 @@
+namespace bloody_jupyter.jupyter.wire
+
+// Jupyter Wire Protocol (v5.3 - v5.5) ZeroMQ message framing + pure-Blood HMAC-SHA256.
+// Delimiter frame separating ZMQ routing identities from signed JSON payload frames.
+pub const IDS_MSG_DELIM: str = "<IDS|MSG>"
+pub const PROTOCOL_VERSION: str = "5.3"
+
+@derive(Eq, Show)
+pub struct WireError {
+    pub reason: str
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Blood SHA-256 (FIPS 180-4) and HMAC-SHA256 (RFC 2104)
+// Zero external OpenSSL/mbedTLS dependency required.
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+fn rotr32(x: u32, n: u32) -> u32 {
+    (x >> n) | (x << (32u32 - n))
+}
+
+@overflow(wrap)
+fn read_u32_be(data: [u8], off: u64) -> u32 {
+    (data[off].to_u32() << 24u32)
+        | (data[off + 1u64].to_u32() << 16u32)
+        | (data[off + 2u64].to_u32() << 8u32)
+        | data[off + 3u64].to_u32()
+}
+
+fn sha256_k() -> [u32; 64] {
+    [
+        0x428a2f98u32, 0x71374491u32, 0xb5c0fbcfu32, 0xe9b5dba5u32,
+        0x3956c25bu32, 0x59f111f1u32, 0x923f82a4u32, 0xab1c5ed5u32,
+        0xd807aa98u32, 0x12835b01u32, 0x243185beu32, 0x550c7dc3u32,
+        0x72be5d74u32, 0x80deb1feu32, 0x9bdc06a7u32, 0xc19bf174u32,
+        0xe49b69c1u32, 0xefbe4786u32, 0x0fc19dc6u32, 0x240ca1ccu32,
+        0x2de92c6fu32, 0x4a7484aau32, 0x5cb0a9dcu32, 0x76f988dau32,
+        0x983e5152u32, 0xa831c66du32, 0xb00327c8u32, 0xbf597fc7u32,
+        0xc6e00bf3u32, 0xd5a79147u32, 0x06ca6351u32, 0x14292967u32,
+        0x27b70a85u32, 0x2e1b2138u32, 0x4d2c6dfcu32, 0x53380d13u32,
+        0x650a7354u32, 0x766a0abbu32, 0x81c2c92eu32, 0x92722c85u32,
+        0xa2bfe8a1u32, 0xa81a664bu32, 0xc24b8b70u32, 0xc76c51a3u32,
+        0xd192e819u32, 0xd6990624u32, 0xf40e3585u32, 0x106aa070u32,
+        0x19a4c116u32, 0x1e376c08u32, 0x2748774cu32, 0x34b0bcb5u32,
+        0x391c0cb3u32, 0x4ed8aa4au32, 0x5b9cca4fu32, 0x682e6ff3u32,
+        0x748f82eeu32, 0x78a5636fu32, 0x84c87814u32, 0x8cc70208u32,
+        0x90befffau32, 0xa4506cebu32, 0xbef9a3f7u32, 0xc67178f2u32,
+    ]
+}
+
+@overflow(wrap)
+pub fn sha256(input: [u8]) -> [u8; 32] {
+    let k = sha256_k()
+    let h: [u32; 8] = [
+        0x6a09e667u32, 0xbb67ae85u32, 0x3c6ef372u32, 0xa54ff53au32,
+        0x510e527fu32, 0x9b05688cu32, 0x1f83d9abu32, 0x5be0cd19u32,
+    ]
+
+    let bit_len: u64 = input.len() * 8u64
+    let padded = std.bytes.Bytes.with_capacity(input.len() + 72u64)
+    padded.push_bytes(input)
+    padded.push_byte(0x80u8)
+    while (padded.len() % 64u64) != 56u64 {
+        padded.push_byte(0u8)
+    }
+    padded.push_u64_be(bit_len)
+
+    let data = padded.view_of()
+    let off: u64 = 0u64
+    while off < data.len() {
+        let w: [u32; 64] = [0u32; 64]
+        for i in 0..16u64 {
+            w[i] = read_u32_be(data, off + i * 4u64)
+        }
+        for i in 16..64u64 {
+            let s0 = rotr32(w[i - 15u64], 7u32) ^ rotr32(w[i - 15u64], 18u32) ^ (w[i - 15u64] >> 3u32)
+            let s1 = rotr32(w[i - 2u64], 17u32) ^ rotr32(w[i - 2u64], 19u32) ^ (w[i - 2u64] >> 10u32)
+            w[i] = w[i - 16u64] + s0 + w[i - 7u64] + s1
+        }
+
+        let a = h[0]
+        let b = h[1]
+        let c = h[2]
+        let d = h[3]
+        let e = h[4]
+        let f = h[5]
+        let g = h[6]
+        let hh = h[7]
+
+        for i in 0..64u64 {
+            let s1 = rotr32(e, 6u32) ^ rotr32(e, 11u32) ^ rotr32(e, 25u32)
+            let ch = (e & f) ^ ((~e) & g)
+            let temp1 = hh + s1 + ch + k[i] + w[i]
+            let s0 = rotr32(a, 2u32) ^ rotr32(a, 13u32) ^ rotr32(a, 22u32)
+            let maj = (a & b) ^ (a & c) ^ (b & c)
+            let temp2 = s0 + maj
+
+            hh = g
+            g = f
+            f = e
+            e = d + temp1
+            d = c
+            c = b
+            b = a
+            a = temp1 + temp2
+        }
+
+        h[0] = h[0] + a
+        h[1] = h[1] + b
+        h[2] = h[2] + c
+        h[3] = h[3] + d
+        h[4] = h[4] + e
+        h[5] = h[5] + f
+        h[6] = h[6] + g
+        h[7] = h[7] + hh
+        off = off + 64u64
+    }
+
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..8u64 {
+        let word = h[i]
+        out[i * 4u64] = ((word >> 24u32) & 0xffu32).to_u8()
+        out[i * 4u64 + 1u64] = ((word >> 16u32) & 0xffu32).to_u8()
+        out[i * 4u64 + 2u64] = ((word >> 8u32) & 0xffu32).to_u8()
+        out[i * 4u64 + 3u64] = (word & 0xffu32).to_u8()
+    }
+    out
+}
+
+pub fn hmac_sha256(key: [u8], msg: [u8]) -> [u8; 32] {
+    let k_block: [u8; 64] = [0u8; 64]
+    if key.len() > 64u64 {
+        let kh = sha256(key)
+        for i in 0..32u64 {
+            k_block[i] = kh[i]
+        }
+    } else {
+        for i in 0..key.len() {
+            k_block[i] = key[i]
+        }
+    }
+
+    let ipad = std.bytes.Bytes.with_capacity(64u64 + msg.len())
+    for i in 0..64u64 {
+        ipad.push_byte(k_block[i] ^ 0x36u8)
+    }
+    ipad.push_bytes(msg)
+    let inner = sha256(ipad.view_of())
+
+    let opad = std.bytes.Bytes.with_capacity(96u64)
+    for i in 0..64u64 {
+        opad.push_byte(k_block[i] ^ 0x5cu8)
+    }
+    opad.push_bytes(inner)
+    sha256(opad.view_of())
+}
+
+pub fn bytes_to_hex(data: [u8]) -> str {
+    let digits = b"0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(data.len() * 2u64)
+    for i in 0..data.len() {
+        let b = data[i].to_u64()
+        out.push_byte(digits[(b >> 4u64) & 0x0fu64])
+        out.push_byte(digits[b & 0x0fu64])
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+// Compute the Jupyter Wire Protocol HMAC-SHA256 hex digest over the 4 JSON frames:
+// header, parent_header, metadata, content.
+pub fn sign_frames(
+    key: str,
+    header_json: str,
+    parent_header_json: str,
+    metadata_json: str,
+    content_json: str,
+) -> str {
+    if key.is_empty() {
+        return ""
+    }
+    let payload = std.bytes.Bytes.with_capacity(
+        header_json.len() + parent_header_json.len() + metadata_json.len() + content_json.len(),
+    )
+    payload.push_str(header_json)
+    payload.push_str(parent_header_json)
+    payload.push_str(metadata_json)
+    payload.push_str(content_json)
+    let digest = hmac_sha256(key, payload.view_of())
+    bytes_to_hex(digest)
+}
+
+// ---------------------------------------------------------------------------
+// Jupyter Wire Protocol Message Types
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+pub struct Header {
+    pub msg_id: str
+    pub session: str
+    pub username: str
+    pub date: str
+    pub msg_type: str
+    pub version: str = "5.3"
+}
+
+pub struct WireMessage {
+    pub identities: Vec<Vec<u8>>
+    pub signature: str
+    pub header_json: str
+    pub parent_header_json: str
+    pub metadata_json: str
+    pub content_json: str
+    pub buffers: Vec<Vec<u8>>
+}
+
+pub fn WireMessage.new(
+    move identities: Vec<Vec<u8>>,
+    move header_json: str,
+    move parent_header_json: str,
+    move metadata_json: str,
+    move content_json: str,
+) -> WireMessage {
+    WireMessage {
+        identities: move identities,
+        signature: "",
+        header_json: move header_json,
+        parent_header_json: move parent_header_json,
+        metadata_json: move metadata_json,
+        content_json: move content_json,
+        buffers: Vec.new(),
+    }
+}
+
+pub fn WireMessage.parse_header(m: WireMessage) -> Header fails { std.json.Bad } {
+    std.json.decode<Header>(m.header_json)?
+}
+
+// Encode into multipart ZMQ frames: [ids..., "<IDS|MSG>", hmac_hex, header, parent, meta, content, buffers...]
+pub fn WireMessage.to_frames(m: WireMessage, key: str) -> Vec<Vec<u8>> {
+    let sig = sign_frames(
+        key,
+        m.header_json,
+        m.parent_header_json,
+        m.metadata_json,
+        m.content_json,
+    )
+    let frames: Vec<Vec<u8>> = Vec.with_capacity(m.identities.len() + 6u64 + m.buffers.len())
+    for id in m.identities {
+        frames.push(id.clone())
+    }
+    frames.push(std.bytes.of_str(IDS_MSG_DELIM))
+    frames.push(std.bytes.of_str(sig))
+    frames.push(std.bytes.of_str(m.header_json))
+    frames.push(std.bytes.of_str(m.parent_header_json))
+    frames.push(std.bytes.of_str(m.metadata_json))
+    frames.push(std.bytes.of_str(m.content_json))
+    for buf in m.buffers {
+        frames.push(buf.clone())
+    }
+    frames
+}
+
+// Decode multipart ZMQ frames and verify HMAC-SHA256 signature when `key` is non-empty.
+pub fn WireMessage.from_frames(frames: Vec<Vec<u8>>, key: str) -> WireMessage fails { WireError, std.Malformed } {
+    let delim_idx: u64 = frames.len()
+    for i in 0..frames.len() {
+        if std.bytes.cmp(frames[i].view_of(), IDS_MSG_DELIM) == std.Ordering.Equal {
+            delim_idx = i
+            break
+        }
+    }
+    if delim_idx == frames.len() {
+        fail WireError { reason: "missing <IDS|MSG> delimiter frame" }
+    }
+    if delim_idx + 5u64 >= frames.len() {
+        fail WireError { reason: "truncated Jupyter wire message" }
+    }
+
+    let sig = std.text.from_utf8_slice(frames[delim_idx + 1u64].view_of())?
+    let header_json = std.text.from_utf8_slice(frames[delim_idx + 2u64].view_of())?
+    let parent_json = std.text.from_utf8_slice(frames[delim_idx + 3u64].view_of())?
+    let meta_json = std.text.from_utf8_slice(frames[delim_idx + 4u64].view_of())?
+    let content_json = std.text.from_utf8_slice(frames[delim_idx + 5u64].view_of())?
+
+    if !key.is_empty() {
+        let expected = sign_frames(key, header_json, parent_json, meta_json, content_json)
+        if sig != expected {
+            fail WireError { reason: "HMAC-SHA256 signature mismatch" }
+        }
+    }
+
+    let identities: Vec<Vec<u8>> = Vec.with_capacity(delim_idx)
+    for i in 0..delim_idx {
+        identities.push(frames[i].clone())
+    }
+
+    let buffers: Vec<Vec<u8>> = Vec.new()
+    let buf_start = delim_idx + 6u64
+    for i in buf_start..frames.len() {
+        buffers.push(frames[i].clone())
+    }
+
+    WireMessage {
+        identities: move identities,
+        signature: move sig,
+        header_json: move header_json,
+        parent_header_json: move parent_json,
+        metadata_json: move meta_json,
+        content_json: move content_json,
+        buffers: move buffers,
+    }
+}
+
+pub fn make_execute_request_content(code: str, silent: bool) -> str {
+    let silent_str = if silent { "true" } else { "false" }
+    let b = std.bytes.Bytes.with_capacity(code.len() + 128u64)
+    b.push_str("{\"code\":")
+    std.json.push_str_with(mut b, code, std.json.PutStrOptions {})
+    b.push_str(",\"silent\":")
+    b.push_str(silent_str)
+    b.push_str(",\"store_history\":true,\"user_expressions\":{},\"allow_stdin\":true,\"stop_on_error\":true}")
+    std.bytes.Bytes.into_str(move b) ?? "{}"
+}
+
+pub fn make_interrupt_request_content() -> str {
+    "{}"
+}
+
+pub fn make_kernel_info_request_content() -> str {
+    "{}"
+}
+
+pub fn make_shutdown_request_content(restart: bool) -> str {
+    if restart { "{\"restart\":true}" } else { "{\"restart\":false}" }
+}
+
+test "sha256 matches FIPS 180-4 empty vector" {
+    let digest = sha256(b"")
+    assert bytes_to_hex(digest) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+}
+
+test "hmac_sha256 matches RFC 4231 test case 2" {
+    let digest = hmac_sha256("Jefe", "what do ya want for nothing?")
+    assert bytes_to_hex(digest) == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+}
+
+test "wire message roundtrip verifies HMAC-SHA256" {
+    let key = "bloody-secret-key"
+    let header = std.json.encode(Header {
+        msg_id: "msg-1",
+        session: "sess-1",
+        username: "bloody",
+        date: "2026-12-28T10:00:00Z",
+        msg_type: "execute_request",
+        version: PROTOCOL_VERSION,
+    })
+    let content = make_execute_request_content("print(42)", false)
+    let ids: Vec<Vec<u8>> = Vec.new()
+    ids.push(std.bytes.of_str("client-1"))
+    let msg = WireMessage.new(move ids, move header, "{}", "{}", move content)
+    let frames = msg.to_frames(key)
+    assert frames.len() == 7u64
+    let decoded = WireMessage.from_frames(frames, key)?
+    let h = decoded.parse_header()?
+    assert h.msg_id == "msg-1"
+    assert h.msg_type == "execute_request"
+}
