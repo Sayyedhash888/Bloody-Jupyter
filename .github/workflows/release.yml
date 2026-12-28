@@ -19,19 +19,19 @@ jobs:
         include:
           - os: ubuntu-latest
             arch: x86_64
-            blood_target: x86_64-unknown-linux-gnu
+            blood_suffix: linux-x86_64.tar.gz
             platform_tag: manylinux_2_28_x86_64
           - os: ubuntu-24.04-arm
             arch: aarch64
-            blood_target: aarch64-unknown-linux-gnu
+            blood_suffix: linux-arm64.tar.gz
             platform_tag: manylinux_2_28_aarch64
           - os: macos-15
             arch: arm64
-            blood_target: aarch64-apple-darwin
+            blood_suffix: macos-arm64.tar.gz
             platform_tag: macosx_15_0_arm64
           - os: windows-latest
             arch: x64
-            blood_target: x86_64-pc-windows-msvc
+            blood_suffix: windows-x86_64.zip
             platform_tag: win_amd64
 
     steps:
@@ -71,22 +71,49 @@ jobs:
       - name: Download and install Blood compiler
         shell: bash
         env:
-          BLOOD_TARGET: ${{ matrix.blood_target }}
-          BLOOD_VERSION: "0.0.25"
+          BLOOD_SUFFIX: ${{ matrix.blood_suffix }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
           mkdir -p "$HOME/.blood-toolchain"
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            ARCHIVE="blood-${BLOOD_VERSION}-${BLOOD_TARGET}.zip"
-            curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${ARCHIVE}" -o "$ARCHIVE"
+          ASSET_URL="$(python - <<'PY'
+          import json, os, sys, urllib.request
+          suffix = os.environ["BLOOD_SUFFIX"]
+          token = os.environ.get("GH_TOKEN", "")
+          headers = {"Accept": "application/vnd.github+json", "User-Agent": "bloody-jupyter-ci"}
+          if token:
+              headers["Authorization"] = f"Bearer {token}"
+          req = urllib.request.Request("https://api.github.com/repos/anomalyco/blood/releases?per_page=10", headers=headers)
+          with urllib.request.urlopen(req, timeout=30) as resp:
+              releases = json.load(resp)
+          for rel in releases:
+              for asset in rel.get("assets", []):
+                  if asset.get("name", "").endswith(suffix):
+                      print(asset["browser_download_url"])
+                      sys.exit(0)
+          sys.exit(f"No anomalyco/blood release asset found ending with: {suffix}")
+          PY
+          )"
+          echo "Resolved Blood asset URL: $ASSET_URL"
+          ARCHIVE="blood-${BLOOD_SUFFIX}"
+          curl -fsSL --retry 3 --retry-delay 2 --retry-all-errors "$ASSET_URL" -o "$ARCHIVE"
+          if [[ "$ARCHIVE" == *.zip ]]; then
             unzip -q "$ARCHIVE" -d "$HOME/.blood-toolchain"
           else
-            ARCHIVE="blood-${BLOOD_VERSION}-${BLOOD_TARGET}.tar.gz"
-            curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${ARCHIVE}" -o "$ARCHIVE"
             tar -xzf "$ARCHIVE" -C "$HOME/.blood-toolchain"
           fi
-          BIN_DIR="$(find "$HOME/.blood-toolchain" -type f \( -name blood -o -name blood.exe \) -exec dirname {} \; | head -n 1)"
+          rm -f "$ARCHIVE"
+          BIN_PATH="$(find "$HOME/.blood-toolchain" -type f \( -name blood -o -name blood.exe \) | head -n 1)"
+          if [ -z "$BIN_PATH" ]; then
+            echo "ERROR: could not find blood binary after extracting $ARCHIVE" >&2
+            exit 1
+          fi
+          if [ "$RUNNER_OS" != "Windows" ]; then
+            chmod +x "$BIN_PATH"
+          fi
+          BIN_DIR="$(dirname "$BIN_PATH")"
           echo "$BIN_DIR" >> "$GITHUB_PATH"
-          "$BIN_DIR/blood" --version
+          "$BIN_PATH" --version
 
       - name: Build platform-tagged wheel
         env:
