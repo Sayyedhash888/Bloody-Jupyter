@@ -366,6 +366,9 @@ def main() -> int:
         if ui_dst.exists():
             shutil.rmtree(ui_dst)
         shutil.copytree(ui_src, ui_dst)
+        ico_src = ROOT / "assets" / "bloody-jupyter.ico"
+        if ico_src.is_file():
+            shutil.copy2(ico_src, ui_dst / "bloody-jupyter.ico")
         print(f"Staged UI:     {ui_dst}", flush=True)
 
     # 3. Clean previous wheels and build a fresh wheel into dist/.

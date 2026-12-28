@@ -59,6 +59,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     ui_dir = Path(__file__).resolve().parent / "ui"
     if ui_dir.is_dir():
         env.setdefault("BLOODY_JUPYTER_UI_DIR", str(ui_dir))
+        ico = ui_dir / "bloody-jupyter.ico"
+        if ico.is_file():
+            env.setdefault("BLOODY_JUPYTER_ICON_PATH", str(ico))
 
     # If the user passed a file argument (`bloody jupyter path/to/file.ipynb`), expose it to the bridge.
     for arg in args:

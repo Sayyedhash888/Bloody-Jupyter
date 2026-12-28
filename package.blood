@@ -1,8 +1,13 @@
 Package {
     name: "bloody_jupyter"
-    version: "0.2.1"
+    version: "0.2.2"
     entry: "bloody_jupyter.main"
     src: "src"
+    windows: Windows {
+        icon: "assets/bloody-jupyter.ico"
+        product: "Bloody Jupyter"
+        description: "Ultra-lightweight native desktop Jupyter client written in Blood"
+    }
     ffi: Ffi {
         symbols: [
             // libzmq (Jupyter Wire Protocol)

@@ -6,8 +6,20 @@
 (() => {
   "use strict";
 
+  // Hide duplicate in-menu minimize/maximize buttons on Windows (native titlebar already provides them).
+  if (/Windows/i.test(navigator.userAgent || "")) {
+    document.documentElement.setAttribute("data-os", "windows");
+  }
+
   const SETTINGS_KEY = "bloody-jupyter-settings";
-  const DEFAULT_SETTINGS = { theme: "light", fontSize: "13", lineNumbers: true, tabWidth: 4 };
+  const DEFAULT_CUSTOM = {
+    canvas: "#121216",
+    chrome: "#1A1A20",
+    surface: "#202028",
+    ink: "#F4F4F5",
+    accent: "#3B82F6"
+  };
+  const DEFAULT_SETTINGS = { theme: "light", fontSize: "13", lineNumbers: true, tabWidth: 4, custom: { ...DEFAULT_CUSTOM } };
 
   function loadSettings() {
     try {
@@ -91,6 +103,12 @@
     setFontSize: document.getElementById("bj-set-fontsize"),
     setLineNos: document.getElementById("bj-set-linenos"),
     setTabWidth: document.getElementById("bj-set-tabwidth"),
+    customWrap: document.getElementById("bj-custom-colors"),
+    colCanvas: document.getElementById("bj-col-canvas"),
+    colChrome: document.getElementById("bj-col-chrome"),
+    colSurface: document.getElementById("bj-col-surface"),
+    colInk: document.getElementById("bj-col-ink"),
+    colAccent: document.getElementById("bj-col-accent"),
     paletteBackdrop: document.getElementById("bj-palette-backdrop"),
     paletteInput: document.getElementById("bj-palette-input"),
     paletteList: document.getElementById("bj-palette-list")
@@ -110,6 +128,10 @@
     } catch (err) {
       return { ok: false, error: String(err && err.message ? err.message : err) };
     }
+  }
+
+  function stripAnsi(text) {
+    return String(text || "").replace(/\u001b\[[0-9;]*[A-Za-z]/g, "");
   }
 
   function escapeHtml(text) {
@@ -171,14 +193,33 @@
   }
 
   function applySettings() {
+    const rootStyle = document.documentElement.style;
     document.documentElement.setAttribute("data-theme", state.settings.theme);
-    document.documentElement.style.setProperty("--editor-font-size", `${state.settings.fontSize}px`);
-    const labels = { light: "Modest Light", "blood-red": "Blood Red", chocolate: "Chocolate", dark: "Dark Slate" };
+    rootStyle.setProperty("--editor-font-size", `${state.settings.fontSize}px`);
+    const c = { ...DEFAULT_CUSTOM, ...(state.settings.custom || {}) };
+    state.settings.custom = c;
+    if (state.settings.theme === "custom") {
+      rootStyle.setProperty("--bg-canvas", c.canvas);
+      rootStyle.setProperty("--bg-chrome", c.chrome);
+      rootStyle.setProperty("--bg-surface", c.surface);
+      rootStyle.setProperty("--ink", c.ink);
+      rootStyle.setProperty("--accent", c.accent);
+      rootStyle.setProperty("--accent-ink", "#FFFFFF");
+    } else {
+      ["--bg-canvas", "--bg-chrome", "--bg-surface", "--ink", "--accent", "--accent-ink"].forEach((k) => rootStyle.removeProperty(k));
+    }
+    const labels = { light: "Modest Light", "blood-red": "Blood Red", chocolate: "Chocolate", dark: "Vibe Coded", custom: "Custom" };
     els.quickTheme.textContent = labels[state.settings.theme] || "Modest Light";
     els.setTheme.value = state.settings.theme;
     els.setFontSize.value = String(state.settings.fontSize);
     els.setLineNos.checked = Boolean(state.settings.lineNumbers);
     els.setTabWidth.value = String(state.settings.tabWidth);
+    els.customWrap.hidden = state.settings.theme !== "custom";
+    els.colCanvas.value = c.canvas;
+    els.colChrome.value = c.chrome;
+    els.colSurface.value = c.surface;
+    els.colInk.value = c.ink;
+    els.colAccent.value = c.accent;
     saveSettings(state.settings);
   }
 
@@ -215,14 +256,16 @@
     }
 
     cell.outputs = [];
+    delete cell.wrangler;
     cell.execution_count = "*";
     cell.duration_ms = null;
     setKernelStatus("busy", "Busy");
     render();
 
+    const nbDir = tab.path ? tab.path.replace(/[\\/][^\\/]+$/, "") : "";
     const resp = cell.cell_type === "sql"
-      ? await rpc("run_sql", { query: cell.source })
-      : await rpc("execute_cell", { code: cell.source });
+      ? await rpc("run_sql", { query: cell.source, cwd: nbDir })
+      : await rpc("execute_cell", { code: cell.source, cwd: nbDir });
 
     if (resp && resp.ok && resp.result) {
       const res = resp.result;
@@ -230,6 +273,7 @@
       cell.duration_ms = typeof res.duration_ms === "number" ? res.duration_ms : null;
       cell.outputs = Array.isArray(res.outputs) ? res.outputs : [];
       setKernelStatus("idle", "Idle");
+      if (state.rightOpen) refreshVars();
     } else {
       cell.execution_count = "!";
       cell.outputs = [{
@@ -355,8 +399,24 @@
           } else {
             const resp = await rpc("open_file", { path: f.path });
             const nb = makeNotebookTab(f.name, f.ext === ".sql" ? "sql" : "code");
-            if (resp && resp.ok && resp.result && typeof resp.result.content === "string") {
-              nb.cells[0].source = resp.result.content;
+            nb.path = f.path;
+            if (resp && resp.ok && resp.result) {
+              if (resp.result.kind === "notebook" && Array.isArray(resp.result.cells)) {
+                nb.cells = resp.result.cells.map((c) => ({
+                  id: c.id || `cell-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+                  cell_type: c.cell_type || "code",
+                  source: typeof c.source === "string" ? c.source : Array.isArray(c.source) ? c.source.join("") : "",
+                  execution_count: c.execution_count ?? null,
+                  duration_ms: null,
+                  editing: c.cell_type !== "markdown",
+                  outputs: Array.isArray(c.outputs) ? c.outputs : [],
+                  metadata: c.metadata || {}
+                }));
+                nb.metadata = resp.result.metadata || {};
+                nb.selected = 0;
+              } else if (typeof resp.result.content === "string") {
+                nb.cells[0].source = resp.result.content;
+              }
             }
             state.tabs.push(nb);
             state.activeTab = state.tabs.length - 1;
@@ -411,6 +471,150 @@
     }
   }
 
+  function buildSparkSvg(profile) {
+    const w = 78;
+    const h = 18;
+    if (!profile) return "";
+    if (profile.kind === "numeric" && Array.isArray(profile.bins)) {
+      const maxVal = Math.max(1, ...profile.bins);
+      const bw = Math.floor(w / profile.bins.length);
+      const bars = profile.bins.map((c, i) => {
+        const bh = Math.max(1, Math.round((c / maxVal) * (h - 2)));
+        return `<rect x="${i * bw}" y="${h - bh}" width="${Math.max(1, bw - 1)}" height="${bh}" fill="currentColor" opacity="${c === 0 ? 0.16 : 0.78}"/>`;
+      }).join("");
+      return `<svg class="bj-dw-spark" viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" aria-hidden="true">${bars}</svg>`;
+    }
+    if (profile.kind === "categorical" && Array.isArray(profile.top) && profile.top.length > 0) {
+      const maxVal = Math.max(1, ...profile.top.map((t) => t.count));
+      const bw = Math.floor(w / Math.max(profile.top.length, 1));
+      const bars = profile.top.map((t, i) => {
+        const bh = Math.max(2, Math.round((t.count / maxVal) * (h - 2)));
+        return `<rect x="${i * bw}" y="${h - bh}" width="${Math.max(2, bw - 2)}" height="${bh}" fill="currentColor" opacity="0.65"><title>${escapeHtml(t.value)}: ${t.count}</title></rect>`;
+      }).join("");
+      return `<svg class="bj-dw-spark" viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" aria-hidden="true">${bars}</svg>`;
+    }
+    return "";
+  }
+
+  async function openInlineWrangler(cellIdx, varName = "", opts = {}) {
+    const tab = currentTab();
+    if (!tab || tab.kind !== "notebook") return;
+    const cell = tab.cells[cellIdx];
+    if (!cell) return;
+    const guessVar = varName || (/^[A-Za-z_][A-Za-z0-9_]*$/.test((cell.source || "").trim()) ? cell.source.trim() : "df");
+    const page = opts.page || 0;
+    const pageSize = opts.pageSize || 50;
+    const search = opts.search || "";
+    const sortCol = opts.sortCol || "";
+    const sortAsc = opts.sortAsc !== false;
+
+    const resp = await rpc("wrangler_page", { var_name: guessVar, page, page_size: pageSize, search, sort_col: sortCol, sort_asc: sortAsc });
+    if (resp && resp.ok && resp.result && !resp.result.error && Array.isArray(resp.result.columns)) {
+      cell.wrangler = { ...resp.result, search, sort_col: sortCol, sort_asc: sortAsc };
+      render();
+    } else {
+      const msg = (resp && resp.result && resp.result.error) || (resp && resp.error) || "No DataFrame available to inspect.";
+      cell.outputs = [...(cell.outputs || []), { output_type: "error", traceback: [msg] }];
+      render();
+    }
+  }
+
+  function renderInlineWrangler(dw, cellIdx) {
+    const wrap = document.createElement("div");
+    wrap.className = "bj-dw";
+    const cols = Array.isArray(dw.columns) ? dw.columns : [];
+    const total = Number(dw.total_rows || 0);
+    const page = Number(dw.page || 0);
+    const pageSize = Number(dw.page_size || 50);
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+
+    const bar = document.createElement("div");
+    bar.className = "bj-dw-bar";
+
+    const left = document.createElement("div");
+    left.className = "bj-dw-group";
+    left.innerHTML = `<span class="bj-dw-title">${escapeHtml(dw.var_name || "df")}</span><span class="bj-dw-meta">${total.toLocaleString()} × ${cols.length}</span>`;
+
+    const searchIn = document.createElement("input");
+    searchIn.type = "text";
+    searchIn.className = "bj-dw-input";
+    searchIn.placeholder = "Filter rows...";
+    searchIn.value = dw.search || "";
+    searchIn.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        openInlineWrangler(cellIdx, dw.var_name, { page: 0, pageSize, search: searchIn.value, sortCol: dw.sort_col, sortAsc: dw.sort_asc });
+      }
+    });
+
+    const right = document.createElement("div");
+    right.className = "bj-dw-group";
+    const mkBtn = (label, fn) => {
+      const b = document.createElement("button");
+      b.type = "button"; b.className = "bj-pill-btn"; b.textContent = label;
+      b.addEventListener("click", fn);
+      return b;
+    };
+    const insertCode = (line) => {
+      const tab = currentTab();
+      tab.cells.splice(cellIdx + 1, 0, makeCell("code", line));
+      tab.selected = cellIdx + 1;
+      tab.dirty = true;
+      render();
+    };
+    right.append(
+      searchIn,
+      mkBtn("Drop NA", () => insertCode(`${dw.var_name} = ${dw.var_name}.dropna()`)),
+      mkBtn("Dedup", () => insertCode(`${dw.var_name} = ${dw.var_name}.drop_duplicates()`)),
+      mkBtn("Close", () => { delete currentTab().cells[cellIdx].wrangler; render(); })
+    );
+    bar.append(left, right);
+
+    const scroll = document.createElement("div");
+    scroll.className = "bj-dw-scroll";
+    const table = document.createElement("table");
+    table.className = "bj-dw-table";
+    const thead = document.createElement("thead");
+    const htr = document.createElement("tr");
+    cols.forEach((c) => {
+      const th = document.createElement("th");
+      const arrow = dw.sort_col === c.name ? (dw.sort_asc ? " ▲" : " ▼") : "";
+      th.innerHTML = `${escapeHtml(c.name)}${arrow}<span class="bj-dw-col-meta">${escapeHtml(c.dtype)} · ${c.nulls || 0} null</span>${buildSparkSvg(c.profile)}`;
+      th.addEventListener("click", () => {
+        const nextAsc = dw.sort_col === c.name ? !dw.sort_asc : true;
+        openInlineWrangler(cellIdx, dw.var_name, { page: 0, pageSize, search: dw.search, sortCol: c.name, sortAsc: nextAsc });
+      });
+      htr.appendChild(th);
+    });
+    thead.appendChild(htr);
+
+    const tbody = document.createElement("tbody");
+    (dw.rows || []).forEach((r) => {
+      const tr = document.createElement("tr");
+      cols.forEach((c) => {
+        const td = document.createElement("td");
+        td.textContent = r[c.name] == null ? "null" : String(r[c.name]);
+        tr.appendChild(td);
+      });
+      tbody.appendChild(tr);
+    });
+    table.append(thead, tbody);
+    scroll.appendChild(table);
+
+    const foot = document.createElement("div");
+    foot.className = "bj-dw-foot";
+    const info = document.createElement("span");
+    info.textContent = `Page ${page + 1} / ${totalPages}`;
+    const nav = document.createElement("div");
+    nav.className = "bj-dw-group";
+    const prev = mkBtn("Prev", () => { if (page > 0) openInlineWrangler(cellIdx, dw.var_name, { page: page - 1, pageSize, search: dw.search, sortCol: dw.sort_col, sortAsc: dw.sort_asc }); });
+    const next = mkBtn("Next", () => { if (page + 1 < totalPages) openInlineWrangler(cellIdx, dw.var_name, { page: page + 1, pageSize, search: dw.search, sortCol: dw.sort_col, sortAsc: dw.sort_asc }); });
+    nav.append(prev, next);
+    foot.append(info, nav);
+
+    wrap.append(bar, scroll, foot);
+    return wrap;
+  }
+
   function renderRightSidebar() {
     els.rightSidebar.hidden = !state.rightOpen;
     els.varsBtn.setAttribute("aria-pressed", String(state.rightOpen));
@@ -422,11 +626,19 @@
     }
     const table = document.createElement("table");
     table.className = "bj-var-table";
-    table.innerHTML = "<thead><tr><th>Name</th><th>Type</th><th>Shape</th><th>Mem</th></tr></thead>";
+    table.innerHTML = "<thead><tr><th>Name</th><th>Type</th><th>Shape</th><th>Mem</th><th></th></tr></thead>";
     const tbody = document.createElement("tbody");
     state.vars.forEach((v) => {
       const tr = document.createElement("tr");
       tr.innerHTML = `<td>${escapeHtml(v.name)}</td><td>${escapeHtml(v.type)}</td><td>${escapeHtml(v.shape)}</td><td>${escapeHtml(v.size_human)}</td>`;
+      const td = document.createElement("td");
+      if (v.wrangleable) {
+        const b = document.createElement("button");
+        b.type = "button"; b.className = "bj-pill-btn"; b.textContent = "Grid";
+        b.addEventListener("click", () => openInlineWrangler(currentTab().selected, v.name));
+        td.appendChild(b);
+      }
+      tr.appendChild(td);
       tbody.appendChild(tr);
     });
     table.appendChild(tbody);
@@ -445,7 +657,8 @@
     if (out.output_type === "error") {
       const pre = document.createElement("pre");
       pre.className = "bj-out-err";
-      pre.textContent = Array.isArray(out.traceback) ? out.traceback.join("\n") : (out.evalue || "Error");
+      const rawTb = Array.isArray(out.traceback) ? out.traceback.join("\n") : (out.evalue || "Error");
+      pre.textContent = stripAnsi(rawTb);
       el.appendChild(pre);
       return el;
     }
@@ -465,7 +678,7 @@
       btn.type = "button";
       btn.className = "bj-pill-btn";
       btn.textContent = "Open in Data Wrangler";
-      btn.addEventListener("click", () => { state.rightOpen = true; renderRightSidebar(); executeCell(cellIdx, false); });
+      btn.addEventListener("click", () => openInlineWrangler(cellIdx));
       bar.appendChild(btn);
       const scroll = document.createElement("div");
       scroll.className = "bj-out-table-scroll";
@@ -576,7 +789,7 @@
         main.appendChild(md);
       } else {
         const wrap = document.createElement("div");
-        wrap.className = "bj-code-wrap";
+        wrap.className = "bj-code-wrap" + (state.settings.lineNumbers ? "" : " no-linenos");
         const lns = document.createElement("div");
         lns.className = "bj-linenos";
         lns.hidden = !state.settings.lineNumbers;
@@ -615,10 +828,14 @@
         main.appendChild(wrap);
       }
 
-      if ((cell.outputs && cell.outputs.length > 0) || typeof cell.duration_ms === "number") {
+      if (cell.wrangler || (cell.outputs && cell.outputs.length > 0) || typeof cell.duration_ms === "number") {
         const outs = document.createElement("div");
         outs.className = "bj-outputs";
-        (cell.outputs || []).forEach((o) => outs.appendChild(renderOutput(o, idx)));
+        if (cell.wrangler) {
+          outs.appendChild(renderInlineWrangler(cell.wrangler, idx));
+        } else {
+          (cell.outputs || []).forEach((o) => outs.appendChild(renderOutput(o, idx)));
+        }
         if (typeof cell.duration_ms === "number") {
           const meta = document.createElement("div");
           meta.className = "bj-out-meta";
@@ -640,7 +857,7 @@
     file: [
       { label: "New Python Notebook", run: () => { state.tabs.push(makeNotebookTab(`notebook-${state.tabs.length + 1}.ipynb`)); state.activeTab = state.tabs.length - 1; render(); } },
       { label: "New SQL Query Sheet", run: () => { state.tabs.push(makeNotebookTab(`query-${state.tabs.length + 1}.sql`, "sql")); state.activeTab = state.tabs.length - 1; render(); } },
-      { label: "Save Notebook", key: "Ctrl+S", run: () => { currentTab().dirty = false; rpc("save_notebook", { path: currentTab().title }); renderTabs(); } }
+      { label: "Save Notebook", key: "Ctrl+S", run: () => { const t = currentTab(); t.dirty = false; rpc("save_notebook", { path: t.path || t.title, cells: t.cells, metadata: t.metadata }); renderTabs(); } }
     ],
     edit: [
       { label: "Insert Code Cell Below", key: "B", run: () => { const t = currentTab(); if (t.kind === "notebook") { t.cells.splice(t.selected + 1, 0, makeCell("code")); t.selected++; render(); } } },
@@ -665,7 +882,8 @@
       { label: "Theme: Modest Light", run: () => { state.settings.theme = "light"; applySettings(); } },
       { label: "Theme: Blood Red", run: () => { state.settings.theme = "blood-red"; applySettings(); } },
       { label: "Theme: Crème Alabaster & Chocolate", run: () => { state.settings.theme = "chocolate"; applySettings(); } },
-      { label: "Theme: Dark Slate", run: () => { state.settings.theme = "dark"; applySettings(); } }
+      { label: "Theme: Vibe Coded", run: () => { state.settings.theme = "dark"; applySettings(); } },
+      { label: "Theme: Custom (5 Colors)", run: () => { state.settings.theme = "custom"; applySettings(); els.settingsBackdrop.hidden = false; } }
     ],
     help: [
       { label: "Command Palette", key: "Ctrl+Shift+P", run: () => { state.paletteOpen = true; els.paletteBackdrop.hidden = false; renderPalette(); els.paletteInput.focus(); } }
@@ -732,7 +950,7 @@
   document.getElementById("bj-side-refresh").addEventListener("click", () => refreshFiles());
   document.getElementById("bj-side-new").addEventListener("click", () => { state.tabs.push(makeNotebookTab(`notebook-${state.tabs.length + 1}.ipynb`)); state.activeTab = state.tabs.length - 1; render(); });
   document.getElementById("bj-tab-new").addEventListener("click", () => openLauncherTab());
-  document.getElementById("bj-btn-save").addEventListener("click", () => { currentTab().dirty = false; rpc("save_notebook", { path: currentTab().title }); renderTabs(); });
+  document.getElementById("bj-btn-save").addEventListener("click", () => { const t = currentTab(); t.dirty = false; rpc("save_notebook", { path: t.path || t.title, cells: t.cells, metadata: t.metadata }); renderTabs(); });
   document.getElementById("bj-btn-add").addEventListener("click", () => { const t = currentTab(); if (t.kind === "notebook") { t.cells.splice(t.selected + 1, 0, makeCell("code")); t.selected++; render(); } });
   document.getElementById("bj-btn-add-md").addEventListener("click", () => { const t = currentTab(); if (t.kind === "notebook") { t.cells.splice(t.selected + 1, 0, makeCell("markdown")); t.selected++; render(); } });
   document.getElementById("bj-btn-add-sql").addEventListener("click", () => { const t = currentTab(); if (t.kind === "notebook") { t.cells.splice(t.selected + 1, 0, makeCell("sql")); t.selected++; render(); } });
@@ -760,11 +978,24 @@
     }
   });
   els.quickTheme.addEventListener("click", () => {
-    const order = ["light", "blood-red", "chocolate", "dark"];
+    const order = ["light", "blood-red", "chocolate", "dark", "custom"];
     state.settings.theme = order[(order.indexOf(state.settings.theme) + 1) % order.length];
     applySettings();
   });
   els.setTheme.addEventListener("change", () => { state.settings.theme = els.setTheme.value; applySettings(); });
+  [
+    [els.colCanvas, "canvas"],
+    [els.colChrome, "chrome"],
+    [els.colSurface, "surface"],
+    [els.colInk, "ink"],
+    [els.colAccent, "accent"]
+  ].forEach(([input, key]) => {
+    input.addEventListener("input", () => {
+      state.settings.theme = "custom";
+      state.settings.custom[key] = input.value;
+      applySettings();
+    });
+  });
   els.setFontSize.addEventListener("change", () => { state.settings.fontSize = els.setFontSize.value; applySettings(); });
   els.setLineNos.addEventListener("change", () => { state.settings.lineNumbers = els.setLineNos.checked; applySettings(); render(); });
   els.setTabWidth.addEventListener("change", () => { state.settings.tabWidth = Number(els.setTabWidth.value); applySettings(); });
@@ -777,7 +1008,7 @@
     if ((ev.ctrlKey || ev.metaKey) && ev.shiftKey && ev.key.toLowerCase() === "v") { ev.preventDefault(); state.rightOpen = !state.rightOpen; if (state.rightOpen) refreshVars(); renderRightSidebar(); return; }
     if (ev.shiftKey && ev.key === "Enter") { ev.preventDefault(); executeCell(currentTab().selected, true); return; }
     if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter") { ev.preventDefault(); executeCell(currentTab().selected, false); return; }
-    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "s") { ev.preventDefault(); currentTab().dirty = false; rpc("save_notebook", { path: currentTab().title }); renderTabs(); return; }
+    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "s") { ev.preventDefault(); const t = currentTab(); t.dirty = false; rpc("save_notebook", { path: t.path || t.title, cells: t.cells, metadata: t.metadata }); renderTabs(); return; }
     if (ev.key === "Escape") { closeMenus(); els.settingsBackdrop.hidden = true; state.paletteOpen = false; els.paletteBackdrop.hidden = true; setMode("command"); if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); return; }
     if (state.mode !== "command") return;
     const t = currentTab();

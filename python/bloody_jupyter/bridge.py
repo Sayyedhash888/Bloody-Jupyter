@@ -26,21 +26,30 @@ class KernelBridge:
         self.execution_count: int = 0
         self.started_at: float = 0.0
 
-    def start(self) -> None:
+    def start(self, cwd: Optional[str] = None) -> None:
         if self.kc is not None:
             return
         from jupyter_client import KernelManager
 
         self.km = KernelManager(kernel_name=self.kernel_name)
-        self.km.start_kernel()
+        start_kwargs: Dict[str, Any] = {}
+        if cwd and Path(cwd).is_dir():
+            start_kwargs["cwd"] = str(Path(cwd).resolve())
+        self.km.start_kernel(**start_kwargs)
         self.kc = self.km.client()
         self.kc.start_channels()
         self.kc.wait_for_ready(timeout=20)
         self.started_at = time.monotonic()
+        self._cwd = str(Path(cwd).resolve()) if (cwd and Path(cwd).is_dir()) else ""
 
-    def execute_cell(self, code: str, timeout: float = 60.0) -> Dict[str, Any]:
+    def execute_cell(self, code: str, timeout: float = 60.0, cwd: Optional[str] = None) -> Dict[str, Any]:
         """Execute Python code in the kernel and return collected IOPub outputs."""
-        self.start()
+        self.start(cwd=cwd)
+        if cwd and Path(cwd).is_dir():
+            resolved = str(Path(cwd).resolve())
+            if getattr(self, "_cwd", "") != resolved:
+                self._cwd = resolved
+                self._sync_cwd(resolved)
         t0 = time.perf_counter()
         outputs: List[Dict[str, Any]] = []
         status = "ok"
@@ -99,7 +108,19 @@ class KernelBridge:
             "outputs": outputs,
         }
 
-    def run_sql(self, query: str) -> Dict[str, Any]:
+    def _sync_cwd(self, target_dir: str) -> None:
+        """Silently chdir the live kernel to match the active notebook's folder."""
+        msg_id = self.kc.execute(f"import os; os.chdir({target_dir!r})", silent=True, store_history=False)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            try:
+                msg = self.kc.get_iopub_msg(timeout=0.3)
+            except Exception:
+                continue
+            if msg.get("parent_header", {}).get("msg_id") == msg_id and msg.get("msg_type") == "status" and msg.get("content", {}).get("execution_state") == "idle":
+                break
+
+    def run_sql(self, query: str, cwd: Optional[str] = None) -> Dict[str, Any]:
         """Run SQL inside the active kernel using duckdb or sqlite3 over in-memory DataFrames."""
         wrapper = (
             "def __bj_run_sql(query):\n"
@@ -124,7 +145,125 @@ class KernelBridge:
             "        return pd.read_sql_query(query, con)\n"
             f"__bj_run_sql({query!r})\n"
         )
-        return self.execute_cell(wrapper)
+        return self.execute_cell(wrapper, cwd=cwd)
+
+    def _eval_json(self, code: str, timeout: float = 15.0) -> Dict[str, Any]:
+        """Run a silent snippet in the live kernel that prints a single JSON object."""
+        self.start()
+        msg_id = self.kc.execute(code, silent=False, store_history=False)
+        deadline = time.monotonic() + timeout
+        chunks: List[str] = []
+        while time.monotonic() < deadline:
+            try:
+                msg = self.kc.get_iopub_msg(timeout=0.4)
+            except Exception:
+                continue
+            if msg.get("parent_header", {}).get("msg_id") != msg_id:
+                continue
+            mtype = msg.get("msg_type")
+            content = msg.get("content", {})
+            if mtype == "stream" and content.get("name") == "stdout":
+                chunks.append(content.get("text", ""))
+            elif mtype == "status" and content.get("execution_state") == "idle":
+                break
+        raw = "".join(chunks).strip()
+        if not raw:
+            return {}
+        last_line = raw.splitlines()[-1]
+        return json.loads(last_line)
+
+    def inspect_vars(self) -> Dict[str, Any]:
+        """Inspect active user variables inside the live kernel, sorted by memory descending."""
+        snippet = (
+            "import json as _bj_json, sys as _bj_sys\n"
+            "_bj_out = []\n"
+            "for _k, _v in list(globals().items()):\n"
+            "    if _k.startswith('_') or _k in ('In','Out','get_ipython','exit','quit','open'): continue\n"
+            "    if callable(_v) or type(_v).__name__ == 'module': continue\n"
+            "    _mod = type(_v).__module__ or ''\n"
+            "    _sz = _bj_sys.getsizeof(_v)\n"
+            "    if hasattr(_v, 'memory_usage'):\n"
+            "        try:\n"
+            "            _u = _v.memory_usage(deep=True)\n"
+            "            _sz = int(_u.sum() if hasattr(_u, 'sum') else _u)\n"
+            "        except Exception: pass\n"
+            "    elif hasattr(_v, 'estimated_size'):\n"
+            "        try: _sz = int(_v.estimated_size())\n"
+            "        except Exception: pass\n"
+            "    elif hasattr(_v, 'nbytes'):\n"
+            "        try: _sz = int(_v.nbytes)\n"
+            "        except Exception: pass\n"
+            "    _sh = ' x '.join(str(d) for d in _v.shape) if hasattr(_v, 'shape') and isinstance(_v.shape, tuple) else (str(len(_v)) if hasattr(_v, '__len__') else '-')\n"
+            "    _hr = f'{_sz/(1024*1024):.2f} MB' if _sz >= 1048576 else (f'{_sz/1024:.1f} KB' if _sz >= 1024 else f'{_sz} B')\n"
+            "    _wr = _mod.startswith(('pandas','polars')) and (hasattr(_v, 'columns') or hasattr(_v, 'name'))\n"
+            "    _bj_out.append({'name': _k, 'type': type(_v).__name__, 'shape': _sh, 'bytes': _sz, 'size_human': _hr, 'wrangleable': bool(_wr)})\n"
+            "_bj_out.sort(key=lambda r: (-r['bytes'], r['name']))\n"
+            "print(_bj_json.dumps({'vars': _bj_out}))\n"
+        )
+        data = self._eval_json(snippet)
+        return data if isinstance(data, dict) and "vars" in data else {"vars": []}
+
+    def wrangler_page(self, var_name: str = "df", page: int = 0, page_size: int = 50, search: str = "", sort_col: str = "", sort_asc: bool = True) -> Dict[str, Any]:
+        """Fetch a paginated PyCharm-style slice + column histograms from a live kernel DataFrame."""
+        snippet = (
+            "import json as _bj_json, math as _bj_math\n"
+            f"_bj_name = {var_name!r}\n"
+            f"_bj_page = {int(page)}\n"
+            f"_bj_ps = {int(page_size)}\n"
+            f"_bj_q = {search!r}\n"
+            f"_bj_sc = {sort_col!r}\n"
+            f"_bj_asc = {bool(sort_asc)!r}\n"
+            "_bj_obj = globals().get(_bj_name)\n"
+            "if _bj_obj is None:\n"
+            "    for _k, _v in list(globals().items()):\n"
+            "        if not _k.startswith('_') and hasattr(_v, 'columns') and hasattr(_v, 'head'):\n"
+            "            _bj_name, _bj_obj = _k, _v\n"
+            "            break\n"
+            "if _bj_obj is None:\n"
+            "    print(_bj_json.dumps({'error': f'Variable not found: {_bj_name}'}))\n"
+            "else:\n"
+            "    _bj_mod = type(_bj_obj).__module__ or ''\n"
+            "    _bj_eng = 'polars' if _bj_mod.startswith('polars') else 'pandas'\n"
+            "    _bj_df = _bj_obj\n"
+            "    if _bj_eng == 'pandas':\n"
+            "        if _bj_q:\n"
+            "            _mask = _bj_df.astype(str).apply(lambda col: col.str.contains(_bj_q, case=False, na=False)).any(axis=1)\n"
+            "            _bj_df = _bj_df[_mask]\n"
+            "        if _bj_sc and _bj_sc in _bj_df.columns:\n"
+            "            _bj_df = _bj_df.sort_values(by=_bj_sc, ascending=_bj_asc, na_position='last')\n"
+            "        _bj_total = int(len(_bj_df))\n"
+            "        _bj_cols = [str(c) for c in _bj_df.columns]\n"
+            "        _bj_start = max(0, _bj_page * _bj_ps)\n"
+            "        _bj_slice = _bj_df.iloc[_bj_start:_bj_start + _bj_ps]\n"
+            "        _bj_sample = _bj_df.head(500)\n"
+            "        _bj_rows = [{str(k): (None if (isinstance(v, float) and _bj_math.isnan(v)) else (v.item() if hasattr(v, 'item') else (str(v) if not isinstance(v, (int, float, bool, str, type(None))) else v))) for k, v in r.items()} for r in _bj_slice.to_dict(orient='records')]\n"
+            "        _bj_profiles = []\n"
+            "        for _c in _bj_cols:\n"
+            "            _s = _bj_sample[_c]\n"
+            "            _nulls = int(_s.isna().sum())\n"
+            "            _dt = str(_s.dtype)\n"
+            "            if _s.dtype.kind in 'iuf':\n"
+            "                _vals = [float(x) for x in _s.dropna().tolist() if _bj_math.isfinite(float(x))]\n"
+            "                if _vals:\n"
+            "                    _lo, _hi = min(_vals), max(_vals)\n"
+            "                    _bins = [0]*10\n"
+            "                    if _hi == _lo: _bins[5] = len(_vals)\n"
+            "                    else:\n"
+            "                        for _x in _vals:\n"
+            "                            _idx = min(9, max(0, int((_x - _lo)/(_hi - _lo)*10)))\n"
+            "                            _bins[_idx] += 1\n"
+            "                    _prof = {'kind':'numeric','bins':_bins,'min':round(_lo,3),'max':round(_hi,3)}\n"
+            "                else:\n"
+            "                    _prof = {'kind':'numeric','bins':[0]*10}\n"
+            "            else:\n"
+            "                _vc = _s.dropna().astype(str).value_counts().head(5)\n"
+            "                _prof = {'kind':'categorical','top':[{'value':str(k),'count':int(v)} for k,v in _vc.items()]}\n"
+            "            _bj_profiles.append({'name':_c,'dtype':_dt,'nulls':_nulls,'profile':_prof})\n"
+            "        print(_bj_json.dumps({'var_name':_bj_name,'engine':_bj_eng,'total_rows':_bj_total,'page':_bj_page,'page_size':_bj_ps,'columns':_bj_profiles,'rows':_bj_rows}))\n"
+            "    else:\n"
+            "        print(_bj_json.dumps({'error': 'Use pandas DataFrame for inline preview'}))\n"
+        )
+        return self._eval_json(snippet, timeout=20.0)
 
     def interrupt(self) -> None:
         if self.km is not None:
@@ -205,6 +344,76 @@ def list_workspace_files(root: Optional[str] = None, subpath: str = "") -> Dict[
     }
 
 
+def load_notebook_dict(path: Path) -> Dict[str, Any]:
+    """Parse an nbformat v4 .ipynb file into structured cells for the UI."""
+    raw = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    cells_out: List[Dict[str, Any]] = []
+    for i, c in enumerate(raw.get("cells", [])):
+        src = c.get("source", "")
+        if isinstance(src, list):
+            src_str = "".join(src)
+        else:
+            src_str = str(src)
+        ctype = c.get("cell_type", "code")
+        cells_out.append({
+            "id": c.get("id") or f"cell-{i}",
+            "cell_type": ctype,
+            "source": src_str,
+            "execution_count": c.get("execution_count"),
+            "outputs": c.get("outputs", []) if isinstance(c.get("outputs"), list) else [],
+            "metadata": c.get("metadata", {}) if isinstance(c.get("metadata"), dict) else {},
+            "editing": ctype != "markdown",
+            "duration_ms": None,
+        })
+    if not cells_out:
+        cells_out.append({
+            "id": "cell-0",
+            "cell_type": "code",
+            "source": "",
+            "execution_count": None,
+            "outputs": [],
+            "metadata": {},
+            "editing": True,
+            "duration_ms": None,
+        })
+    return {
+        "path": str(path),
+        "title": path.name,
+        "nbformat": raw.get("nbformat", 4),
+        "nbformat_minor": raw.get("nbformat_minor", 5),
+        "metadata": raw.get("metadata", {}),
+        "cells": cells_out,
+    }
+
+
+def save_notebook_dict(path: Path, cells: List[Dict[str, Any]], metadata: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Write structured UI cells back to disk as valid nbformat v4 .ipynb JSON."""
+    nb_cells: List[Dict[str, Any]] = []
+    for c in cells:
+        src = str(c.get("source", ""))
+        lines = src.splitlines(keepends=True) if src else []
+        ctype = c.get("cell_type", "code")
+        rec: Dict[str, Any] = {
+            "cell_type": ctype,
+            "id": c.get("id") or "cell-0",
+            "metadata": c.get("metadata", {}),
+            "source": lines,
+        }
+        if ctype == "code" or ctype == "sql":
+            rec["execution_count"] = c.get("execution_count") if isinstance(c.get("execution_count"), int) else None
+            rec["outputs"] = c.get("outputs", [])
+        nb_cells.append(rec)
+
+    nb = {
+        "cells": nb_cells,
+        "metadata": metadata or {"kernelspec": {"name": "python3", "display_name": "Python 3", "language": "python"}},
+        "nbformat": 4,
+        "nbformat_minor": 5,
+    }
+    path.write_text(json.dumps(nb, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+    return {"status": "saved", "path": str(path), "cell_count": len(nb_cells)}
+
+
 def handle_rpc_loop() -> int:
     """JSON-lines RPC loop used when Blood delegates execution to the Python bridge."""
     bridge = KernelBridge()
@@ -218,9 +427,20 @@ def handle_rpc_loop() -> int:
             method = req.get("type", "")
             req_id = req.get("id")
             if method == "execute_cell":
-                result = bridge.execute_cell(req.get("code", ""))
+                result = bridge.execute_cell(req.get("code", ""), cwd=req.get("cwd"))
             elif method == "run_sql":
-                result = bridge.run_sql(req.get("query", ""))
+                result = bridge.run_sql(req.get("query", ""), cwd=req.get("cwd"))
+            elif method == "inspect_vars":
+                result = bridge.inspect_vars()
+            elif method == "wrangler_page":
+                result = bridge.wrangler_page(
+                    var_name=req.get("var_name", "df"),
+                    page=int(req.get("page", 0) or 0),
+                    page_size=int(req.get("page_size", 50) or 50),
+                    search=req.get("search", ""),
+                    sort_col=req.get("sort_col", ""),
+                    sort_asc=bool(req.get("sort_asc", True)),
+                )
             elif method == "interrupt_kernel":
                 bridge.interrupt()
                 result = {"status": "ok"}
@@ -229,9 +449,18 @@ def handle_rpc_loop() -> int:
                 result = {"status": "ok"}
             elif method == "list_files":
                 result = list_workspace_files(req.get("root"), req.get("subpath", ""))
+            elif method == "load_notebook":
+                p = Path(req.get("path", "") or os.environ.get("BLOODY_JUPYTER_OPEN_FILE", ""))
+                result = load_notebook_dict(p)
+            elif method == "save_notebook":
+                p = Path(req.get("path", ""))
+                result = save_notebook_dict(p, req.get("cells", []), req.get("metadata"))
             elif method == "open_file":
                 p = Path(req.get("path", "") or os.environ.get("BLOODY_JUPYTER_OPEN_FILE", ""))
-                result = {"path": str(p), "content": p.read_text(encoding="utf-8", errors="replace")}
+                if p.suffix.lower() == ".ipynb":
+                    result = {"kind": "notebook", **load_notebook_dict(p)}
+                else:
+                    result = {"kind": "text", "path": str(p), "title": p.name, "content": p.read_text(encoding="utf-8", errors="replace")}
             elif method == "shutdown":
                 bridge.shutdown()
                 sys.stdout.write(json.dumps({"id": req_id, "ok": True, "result": {"status": "bye"}}) + "\n")

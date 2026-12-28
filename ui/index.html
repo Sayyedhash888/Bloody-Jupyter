@@ -23,11 +23,11 @@
       <button type="button" id="bj-btn-settings" class="bj-menu-icon" title="Settings (Ctrl+,)">
         <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="2.2"/><path d="M8 2v1.4M8 12.6V14M2 8h1.4M12.6 8H14M3.8 3.8l1 1M11.2 11.2l1 1M12.2 3.8l-1 1M4.8 11.2l-1 1"/></svg>
       </button>
-      <span class="bj-menu-sep-v" aria-hidden="true"></span>
-      <button type="button" id="bj-btn-minimize" class="bj-menu-icon" title="Minimize">
+      <span class="bj-menu-sep-v bj-win-ctl" aria-hidden="true"></span>
+      <button type="button" id="bj-btn-minimize" class="bj-menu-icon bj-win-ctl" title="Minimize">
         <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M3.5 8.5h9"/></svg>
       </button>
-      <button type="button" id="bj-btn-maximize" class="bj-menu-icon" title="Maximize / Restore">
+      <button type="button" id="bj-btn-maximize" class="bj-menu-icon bj-win-ctl" title="Maximize / Restore">
         <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="3.5" width="9" height="9" rx="1"/></svg>
       </button>
       <button type="button" id="bj-btn-fullscreen" class="bj-menu-icon" title="Toggle Fullscreen (F11)">
@@ -183,9 +183,17 @@
             <option value="light">Modest Light (Default)</option>
             <option value="blood-red">Blood Red</option>
             <option value="chocolate">Crème Alabaster &amp; Chocolate</option>
-            <option value="dark">Dark Slate</option>
+            <option value="dark">Vibe Coded</option>
+            <option value="custom">Custom (5 Colors)</option>
           </select>
         </label>
+        <div id="bj-custom-colors" class="bj-custom-colors" hidden>
+          <label class="bj-color-row"><span>Canvas</span><input type="color" id="bj-col-canvas" value="#121216" /></label>
+          <label class="bj-color-row"><span>Chrome / Sidebars</span><input type="color" id="bj-col-chrome" value="#1A1A20" /></label>
+          <label class="bj-color-row"><span>Cell Surface</span><input type="color" id="bj-col-surface" value="#202028" /></label>
+          <label class="bj-color-row"><span>Text Ink</span><input type="color" id="bj-col-ink" value="#F4F4F5" /></label>
+          <label class="bj-color-row"><span>Accent</span><input type="color" id="bj-col-accent" value="#3B82F6" /></label>
+        </div>
         <label class="bj-setting-row">
           <span>Editor Font Size</span>
           <select id="bj-set-fontsize">

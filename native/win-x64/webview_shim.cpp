@@ -207,6 +207,20 @@ extern "C" int webview_ensure_decorated(webview_t w) {
     style |= WS_OVERLAPPEDWINDOW;
     SetWindowLongPtrW(hwnd, GWL_STYLE, style);
     SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+
+    // Apply embedded icon (group 1 from package.blood windows.icon) or fallback .ico path
+    HICON h_small = static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1), IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR));
+    HICON h_big = static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1), IMAGE_ICON, 48, 48, LR_DEFAULTCOLOR));
+    if (!h_small || !h_big) {
+        wchar_t icon_path[MAX_PATH * 2];
+        DWORD len = GetEnvironmentVariableW(L"BLOODY_JUPYTER_ICON_PATH", icon_path, MAX_PATH * 2);
+        if (len > 0 && len < MAX_PATH * 2) {
+            if (!h_small) h_small = static_cast<HICON>(LoadImageW(nullptr, icon_path, IMAGE_ICON, 16, 16, LR_LOADFROMFILE));
+            if (!h_big) h_big = static_cast<HICON>(LoadImageW(nullptr, icon_path, IMAGE_ICON, 48, 48, LR_LOADFROMFILE));
+        }
+    }
+    if (h_small) SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(h_small));
+    if (h_big) SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(h_big));
     return 0;
 }
 
