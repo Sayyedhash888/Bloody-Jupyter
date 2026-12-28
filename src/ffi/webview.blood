@@ -8,6 +8,8 @@ pub const WEBVIEW_HINT_MIN: i32 = 1
 pub const WEBVIEW_HINT_MAX: i32 = 2
 pub const WEBVIEW_HINT_FIXED: i32 = 3
 
+pub const WEBVIEW_ERROR_INVALID_ARGUMENT: i32 = -2
+
 @repr(transparent)
 pub struct WebView {
     priv raw: u64
@@ -57,7 +59,10 @@ pub fn open_window(title: str, width: i32, height: i32, debug: bool) -> WebView 
         fail WebViewError { code: rc_t, op: "webview_set_title" }
     }
     let rc_s = LibWebView.set_size(w, width, height, WEBVIEW_HINT_NONE)
-    if rc_s < 0 {
+    // Work around upstream webview/webview v0.12.0 GTK bug (lines 1978-1988):
+    // set_size_impl applies the resize then falls through and unconditionally
+    // returns WEBVIEW_ERROR_INVALID_ARGUMENT (-2) due to a missing `else`.
+    if rc_s < 0 && rc_s != WEBVIEW_ERROR_INVALID_ARGUMENT {
         fail WebViewError { code: rc_s, op: "webview_set_size" }
     }
     w
