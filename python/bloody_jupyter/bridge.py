@@ -178,8 +178,9 @@ class KernelBridge:
             "import json as _bj_json, sys as _bj_sys\n"
             "_bj_out = []\n"
             "for _k, _v in list(globals().items()):\n"
-            "    if _k.startswith('_') or _k in ('In','Out','get_ipython','exit','quit','open'): continue\n"
-            "    if callable(_v) or type(_v).__name__ == 'module': continue\n"
+            "    if _k.startswith('_') or _k in ('In','Out','get_ipython','exit','quit','open','ip'): continue\n"
+            "    _tname = type(_v).__name__\n"
+            "    if callable(_v) or _tname in ('module','ZMQInteractiveShell','TerminalInteractiveShell','InteractiveShell'): continue\n"
             "    _mod = type(_v).__module__ or ''\n"
             "    _sz = _bj_sys.getsizeof(_v)\n"
             "    if hasattr(_v, 'memory_usage'):\n"
@@ -203,16 +204,18 @@ class KernelBridge:
         data = self._eval_json(snippet)
         return data if isinstance(data, dict) and "vars" in data else {"vars": []}
 
-    def wrangler_page(self, var_name: str = "df", page: int = 0, page_size: int = 50, search: str = "", sort_col: str = "", sort_asc: bool = True) -> Dict[str, Any]:
-        """Fetch a paginated PyCharm-style slice + column histograms from a live kernel DataFrame."""
+    def wrangler_page(self, var_name: str = "df", page: int = 0, page_size: int = 50, search: str = "", sort_col: str = "", sort_asc: bool = True, filter_col: str = "", include_summary: bool = False) -> Dict[str, Any]:
+        """Fetch a paginated PyCharm-style slice + cached column histograms from a live kernel DataFrame."""
         snippet = (
             "import json as _bj_json, math as _bj_math\n"
             f"_bj_name = {var_name!r}\n"
             f"_bj_page = {int(page)}\n"
             f"_bj_ps = {int(page_size)}\n"
             f"_bj_q = {search!r}\n"
+            f"_bj_fc = {filter_col!r}\n"
             f"_bj_sc = {sort_col!r}\n"
             f"_bj_asc = {bool(sort_asc)!r}\n"
+            f"_bj_sum = {bool(include_summary)!r}\n"
             "_bj_obj = globals().get(_bj_name)\n"
             "if _bj_obj is None:\n"
             "    for _k, _v in list(globals().items()):\n"
@@ -227,43 +230,137 @@ class KernelBridge:
             "    _bj_df = _bj_obj\n"
             "    if _bj_eng == 'pandas':\n"
             "        if _bj_q:\n"
-            "            _mask = _bj_df.astype(str).apply(lambda col: col.str.contains(_bj_q, case=False, na=False)).any(axis=1)\n"
-            "            _bj_df = _bj_df[_mask]\n"
+            "            if _bj_fc and _bj_fc in _bj_df.columns:\n"
+            "                _bj_df = _bj_df[_bj_df[_bj_fc].astype(str).str.contains(_bj_q, case=False, na=False)]\n"
+            "            else:\n"
+            "                _mask = _bj_df.astype(str).apply(lambda col: col.str.contains(_bj_q, case=False, na=False)).any(axis=1)\n"
+            "                _bj_df = _bj_df[_mask]\n"
             "        if _bj_sc and _bj_sc in _bj_df.columns:\n"
             "            _bj_df = _bj_df.sort_values(by=_bj_sc, ascending=_bj_asc, na_position='last')\n"
             "        _bj_total = int(len(_bj_df))\n"
             "        _bj_cols = [str(c) for c in _bj_df.columns]\n"
             "        _bj_start = max(0, _bj_page * _bj_ps)\n"
             "        _bj_slice = _bj_df.iloc[_bj_start:_bj_start + _bj_ps]\n"
-            "        _bj_sample = _bj_df.head(500)\n"
             "        _bj_rows = [{str(k): (None if (isinstance(v, float) and _bj_math.isnan(v)) else (v.item() if hasattr(v, 'item') else (str(v) if not isinstance(v, (int, float, bool, str, type(None))) else v))) for k, v in r.items()} for r in _bj_slice.to_dict(orient='records')]\n"
-            "        _bj_profiles = []\n"
-            "        for _c in _bj_cols:\n"
-            "            _s = _bj_sample[_c]\n"
-            "            _nulls = int(_s.isna().sum())\n"
-            "            _dt = str(_s.dtype)\n"
-            "            if _s.dtype.kind in 'iuf':\n"
-            "                _vals = [float(x) for x in _s.dropna().tolist() if _bj_math.isfinite(float(x))]\n"
-            "                if _vals:\n"
-            "                    _lo, _hi = min(_vals), max(_vals)\n"
-            "                    _bins = [0]*10\n"
-            "                    if _hi == _lo: _bins[5] = len(_vals)\n"
+            "        _bj_cache = globals().setdefault('_bj_hist_cache', {})\n"
+            "        _bj_ckey = (_bj_name, _bj_q, _bj_fc, _bj_total, _bj_sum)\n"
+            "        _bj_profiles = _bj_cache.get(_bj_ckey)\n"
+            "        if _bj_profiles is None:\n"
+            "            _bj_sample = _bj_df.head(500)\n"
+            "            _bj_profiles = []\n"
+            "            for _c in _bj_cols:\n"
+            "                _s = _bj_sample[_c]\n"
+            "                _nulls = int(_s.isna().sum())\n"
+            "                _dt = str(_s.dtype)\n"
+            "                _stats = None\n"
+            "                if _s.dtype.kind in 'iuf':\n"
+            "                    _vals = [float(x) for x in _s.dropna().tolist() if _bj_math.isfinite(float(x))]\n"
+            "                    if _vals:\n"
+            "                        _lo, _hi = min(_vals), max(_vals)\n"
+            "                        _bins = [0]*10\n"
+            "                        if _hi == _lo: _bins[5] = len(_vals)\n"
+            "                        else:\n"
+            "                            for _x in _vals:\n"
+            "                                _idx = min(9, max(0, int((_x - _lo)/(_hi - _lo)*10)))\n"
+            "                                _bins[_idx] += 1\n"
+            "                        _prof = {'kind':'numeric','bins':_bins,'min':round(_lo,3),'max':round(_hi,3)}\n"
+            "                        if _bj_sum:\n"
+            "                            _full = _bj_df[_c].dropna()\n"
+            "                            _stats = {'min':round(float(_full.min()),2),'mean':round(float(_full.mean()),2),'median':round(float(_full.median()),2),'std':round(float(_full.std()),2) if len(_full)>1 else 0,'max':round(float(_full.max()),2)}\n"
             "                    else:\n"
-            "                        for _x in _vals:\n"
-            "                            _idx = min(9, max(0, int((_x - _lo)/(_hi - _lo)*10)))\n"
-            "                            _bins[_idx] += 1\n"
-            "                    _prof = {'kind':'numeric','bins':_bins,'min':round(_lo,3),'max':round(_hi,3)}\n"
+            "                        _prof = {'kind':'numeric','bins':[0]*10}\n"
             "                else:\n"
-            "                    _prof = {'kind':'numeric','bins':[0]*10}\n"
-            "            else:\n"
-            "                _vc = _s.dropna().astype(str).value_counts().head(5)\n"
-            "                _prof = {'kind':'categorical','top':[{'value':str(k),'count':int(v)} for k,v in _vc.items()]}\n"
-            "            _bj_profiles.append({'name':_c,'dtype':_dt,'nulls':_nulls,'profile':_prof})\n"
+            "                    _vc = _s.dropna().astype(str).value_counts().head(5)\n"
+            "                    _prof = {'kind':'categorical','top':[{'value':str(k),'count':int(v)} for k,v in _vc.items()]}\n"
+            "                _bj_profiles.append({'name':_c,'dtype':_dt,'nulls':_nulls,'profile':_prof,'stats':_stats})\n"
+            "            _bj_cache[_bj_ckey] = _bj_profiles\n"
             "        print(_bj_json.dumps({'var_name':_bj_name,'engine':_bj_eng,'total_rows':_bj_total,'page':_bj_page,'page_size':_bj_ps,'columns':_bj_profiles,'rows':_bj_rows}))\n"
             "    else:\n"
             "        print(_bj_json.dumps({'error': 'Use pandas DataFrame for inline preview'}))\n"
         )
         return self._eval_json(snippet, timeout=20.0)
+
+    def complete_code(self, code: str, cursor_pos: int, timeout: float = 5.0) -> Dict[str, Any]:
+        """Request real kernel autocompletions via ipykernel `complete_request`."""
+        self.start()
+        msg_id = self.kc.complete(code, cursor_pos)
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                msg = self.kc.get_shell_msg(timeout=0.3)
+            except Exception:
+                continue
+            if msg.get("parent_header", {}).get("msg_id") == msg_id:
+                c = msg.get("content", {})
+                return {
+                    "matches": c.get("matches", []),
+                    "cursor_start": c.get("cursor_start", cursor_pos),
+                    "cursor_end": c.get("cursor_end", cursor_pos),
+                }
+        return {"matches": [], "cursor_start": cursor_pos, "cursor_end": cursor_pos}
+
+    def list_kernels(self) -> Dict[str, Any]:
+        """Return installed Jupyter kernelspecs."""
+        from jupyter_client.kernelspec import find_kernel_specs
+
+        specs = find_kernel_specs()
+        items = [{"name": k, "path": v} for k, v in sorted(specs.items())]
+        return {"active": self.kernel_name, "kernels": items}
+
+    def switch_kernel(self, kernel_name: str) -> Dict[str, Any]:
+        """Shutdown the active kernel and start a new one for `kernel_name`."""
+        if not kernel_name:
+            return {"status": "error", "error": "Missing kernel name"}
+        self.shutdown()
+        self.kernel_name = kernel_name
+        self.execution_count = 0
+        self.start(cwd=getattr(self, "_cwd", None) or None)
+        return {"status": "ok", "kernel": kernel_name}
+
+    def export_csv(self, var_name: str = "df", path: str = "", search: str = "", filter_col: str = "") -> Dict[str, Any]:
+        """Export the (optionally filtered) DataFrame to CSV."""
+        if not path:
+            base = os.environ.get("BLOODY_JUPYTER_CWD") or os.getcwd()
+            path = str(Path(base) / f"{var_name}_export.csv")
+        snippet = (
+            "import json as _bj_json\n"
+            f"_bj_df = globals().get({var_name!r})\n"
+            f"_bj_q = {search!r}\n"
+            f"_bj_fc = {filter_col!r}\n"
+            f"_bj_path = {path!r}\n"
+            "if _bj_df is None:\n"
+            "    print(_bj_json.dumps({'ok': False, 'error': 'Variable not found'}))\n"
+            "else:\n"
+            "    if _bj_q:\n"
+            "        if _bj_fc and _bj_fc in _bj_df.columns:\n"
+            "            _bj_df = _bj_df[_bj_df[_bj_fc].astype(str).str.contains(_bj_q, case=False, na=False)]\n"
+            "        else:\n"
+            "            _mask = _bj_df.astype(str).apply(lambda col: col.str.contains(_bj_q, case=False, na=False)).any(axis=1)\n"
+            "            _bj_df = _bj_df[_mask]\n"
+            "    _bj_df.to_csv(_bj_path, index=False)\n"
+            "    print(_bj_json.dumps({'ok': True, 'path': _bj_path, 'rows': int(len(_bj_df))}))\n"
+        )
+        return self._eval_json(snippet, timeout=20.0)
+
+    def clear_cache(self) -> Dict[str, Any]:
+        """Release cached DataFrame histograms inside the live kernel and bridge to free RAM."""
+        import gc
+
+        res: Dict[str, Any] = {"ok": True}
+        if self.kc is not None:
+            res = self._eval_json(
+                "import json as _bj_json, gc as _bj_gc\n"
+                "globals().pop('_bj_hist_cache', None)\n"
+                "_bj_gc.collect()\n"
+                "print(_bj_json.dumps({'ok': True}))\n",
+                timeout=5.0,
+            )
+        gc.collect()
+        return res
+
+    def trim_memory(self) -> Dict[str, Any]:
+        """Force garbage collection in both the live kernel and the bridge process."""
+        return self.clear_cache()
 
     def interrupt(self) -> None:
         if self.km is not None:
@@ -414,6 +511,84 @@ def save_notebook_dict(path: Path, cells: List[Dict[str, Any]], metadata: Option
     return {"status": "saved", "path": str(path), "cell_count": len(nb_cells)}
 
 
+def fetch_ai_models(provider: str, api_key: str = "", base_url: str = "") -> Dict[str, Any]:
+    """Fetch live model IDs from OpenAI, OpenRouter, Gemini, Ollama, or custom endpoints."""
+    import urllib.request
+
+    if provider in ("openai", "openrouter", "gemini") and not api_key:
+        return {"ok": False, "models": [], "error": "Enter API key to auto-fetch models."}
+
+    urls = {
+        "openai": "https://api.openai.com/v1/models",
+        "openrouter": "https://openrouter.ai/api/v1/models",
+        "gemini": "https://generativelanguage.googleapis.com/v1beta/openai/models",
+        "ollama": "http://localhost:11434/api/tags",
+    }
+    if provider == "custom":
+        base = (base_url or "").rstrip("/")
+        if not base:
+            return {"ok": False, "models": [], "error": "Enter Base URL for custom provider."}
+        url = base if base.endswith("/models") else f"{base}/models"
+    else:
+        url = urls.get(provider, urls["openai"])
+
+    headers = {"Accept": "application/json", "User-Agent": "bloody-jupyter/0.2.2"}
+    if api_key and provider != "ollama":
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        if provider == "ollama":
+            models = [m.get("name", "") for m in data.get("models", []) if m.get("name")]
+        else:
+            models = [m.get("id", "") for m in data.get("data", []) if m.get("id")]
+            # Clean leading "models/" prefix returned by Gemini OpenAI-compat endpoint if present.
+            if provider == "gemini":
+                models = [m.replace("models/", "", 1) if m.startswith("models/") else m for m in models]
+        models = sorted(set(models))
+        return {"ok": True, "models": models}
+    except Exception as exc:
+        return {"ok": False, "models": [], "error": str(exc)}
+
+
+def call_byok_ai(provider: str, model: str, api_key: str, base_url: str, prompt: str, context: str = "") -> Dict[str, Any]:
+    """Call a user-supplied OpenAI-compatible AI endpoint (BYOK, zero extra dependencies)."""
+    import urllib.request
+
+    if not api_key and provider != "ollama":
+        return {"ok": False, "error": "Set your API key in Settings -> AI (BYOK) first."}
+
+    endpoints = {
+        "openai": "https://api.openai.com/v1/chat/completions",
+        "openrouter": "https://openrouter.ai/api/v1/chat/completions",
+        "gemini": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+        "ollama": "http://localhost:11434/v1/chat/completions",
+    }
+    url = (base_url.strip() if base_url else "") or endpoints.get(provider, endpoints["openai"])
+    user_msg = f"{prompt}\n\nActive cell code:\n```python\n{context}\n```" if context.strip() else prompt
+    body = json.dumps({
+        "model": model or "gpt-4o-mini",
+        "messages": [
+            {"role": "system", "content": "You are a concise data science coding assistant inside Bloody Jupyter. Return clean, explicit Python code when asked."},
+            {"role": "user", "content": user_msg},
+        ],
+    }).encode("utf-8")
+
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=45) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        text = data["choices"][0]["message"]["content"]
+        return {"ok": True, "reply": text}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
 def handle_rpc_loop() -> int:
     """JSON-lines RPC loop used when Blood delegates execution to the Python bridge."""
     bridge = KernelBridge()
@@ -440,7 +615,41 @@ def handle_rpc_loop() -> int:
                     search=req.get("search", ""),
                     sort_col=req.get("sort_col", ""),
                     sort_asc=bool(req.get("sort_asc", True)),
+                    filter_col=req.get("filter_col", ""),
+                    include_summary=bool(req.get("include_summary", False)),
                 )
+            elif method == "complete_code":
+                result = bridge.complete_code(req.get("code", ""), int(req.get("cursor_pos", 0) or 0))
+            elif method == "list_kernels":
+                result = bridge.list_kernels()
+            elif method == "switch_kernel":
+                result = bridge.switch_kernel(req.get("kernel_name", ""))
+            elif method == "export_csv":
+                result = bridge.export_csv(
+                    var_name=req.get("var_name", "df"),
+                    path=req.get("path", ""),
+                    search=req.get("search", ""),
+                    filter_col=req.get("filter_col", ""),
+                )
+            elif method == "ai_list_models":
+                result = fetch_ai_models(
+                    provider=req.get("provider", "openai"),
+                    api_key=req.get("api_key", ""),
+                    base_url=req.get("base_url", ""),
+                )
+            elif method == "ai_chat":
+                result = call_byok_ai(
+                    provider=req.get("provider", "openai"),
+                    model=req.get("model", ""),
+                    api_key=req.get("api_key", ""),
+                    base_url=req.get("base_url", ""),
+                    prompt=req.get("prompt", ""),
+                    context=req.get("context", ""),
+                )
+            elif method == "clear_cache":
+                result = bridge.clear_cache()
+            elif method == "trim_memory":
+                result = bridge.trim_memory()
             elif method == "interrupt_kernel":
                 bridge.interrupt()
                 result = {"status": "ok"}

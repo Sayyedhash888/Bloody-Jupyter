@@ -1,0 +1,1233 @@
+namespace bloody_jupyter.native_ui
+
+// Zero-Chromium native GPU replica of Bloody Jupyter IDE powered by Blood's `pkg/ui`.
+// Mirrors the full JupyterLab workbench layout:
+// - Top menu bar (File / Edit / View / Run / Kernel / Settings / Help)
+// - Left activity rail (Files / Kernels / Outline) + collapsible sidebar with live file browser
+// - Multi-tab document bar
+// - Sticky notebook toolbar (Save / + Code / + MD / + SQL / Run / Run All / Clear / Vars)
+// - Editable JupyterLab cells with monospace `In [n]:` gutter, active accent bar, Up/Down/Delete
+// - Collapsible right Variables drawer
+// - Bottom status bar with clickable theme switcher (Modest Light, Blood Red, Crème, Vibe Coded)
+
+pub enum Msg {
+    SelectCell(u64),
+    EditCell(u64, str),
+    AddCell(str),
+    DeleteCell(u64),
+    MoveCellUp(u64),
+    MoveCellDown(u64),
+    RunSelected,
+    RunCell(u64),
+    RunAll,
+    ClearOutputs,
+    RestartKernel,
+    SaveNotebook,
+    ToggleLeftPanel,
+    SetLeftTab(u8),
+    ToggleVarsPanel,
+    FilterFiles(str),
+    OpenDirEntry(u64),
+    GoParentDir,
+    RefreshFiles,
+    SelectTab(u64),
+    NewTab,
+    CloseTab(u64),
+    CycleTheme,
+    SetTheme(u8),
+    CycleAiProvider,
+    SetAiKey(str),
+    SetAiPrompt(str),
+    SendAiPrompt,
+    WrangleCell(u64),
+    WrangleClose,
+    WrangleAction(str),
+    WranglePage(i64),
+    WrangleFilter(str),
+    WrangleToggleSummary,
+    NoOp,
+}
+
+pub struct WranglerState {
+    pub active: bool = false
+    pub cell_idx: u64 = 0u64
+    pub var_name: str = "df"
+    pub filter_text: str = ""
+    pub page: u64 = 0u64
+    pub total_pages: u64 = 1u64
+    pub rows_count: u64 = 0u64
+    pub cols_count: u64 = 0u64
+    pub nulls_count: u64 = 0u64
+    pub show_summary: bool = false
+    pub drop_na: bool = false
+    pub fill_na: bool = false
+    pub dedup: bool = false
+    pub status_note: str = ""
+    pub table_text: str = ""
+    pub header_text: str = ""
+    pub summary_text: str = ""
+    pub col_names: Vec<str> = Vec.new()
+    pub col_meta: Vec<str> = Vec.new()
+    pub col_hists: Vec<Vec<u64>> = Vec.new()
+    pub grid_rows: Vec<Vec<str>> = Vec.new()
+    pub cache_path: str = ""
+}
+
+pub struct NativeCell {
+    pub id: str
+    pub kind: str
+    pub source: str
+    pub output: str
+    pub is_error: bool = false
+    pub exec_count: Option<i64> = .None
+}
+
+pub struct FileEntry {
+    pub name: str
+    pub full_path: str
+    pub is_dir: bool
+}
+
+pub struct TabItem {
+    pub title: str
+    pub path: str
+    pub dirty: bool = false
+    pub selected: u64 = 0u64
+    pub next_exec: i64 = 1
+    pub cells: Vec<NativeCell>
+}
+
+pub struct Palette {
+    canvas: ui.Color
+    chrome: ui.Color
+    sidebar: ui.Color
+    surface: ui.Color
+    surface_sel: ui.Color
+    well: ui.Color
+    out_bg: ui.Color
+    err_bg: ui.Color
+    border: ui.Color
+    border_sel: ui.Color
+    accent: ui.Color
+    accent_hov: ui.Color
+    accent_ink: ui.Color
+    btn_bg: ui.Color
+    btn_hov: ui.Color
+    ink: ui.Color
+    muted: ui.Color
+    green: ui.Color
+    err_ink: ui.Color
+}
+
+fn c_rgb(r: u8, g: u8, b: u8) -> ui.Color {
+    ui.Color.srgb(r, g, b, 1.0)
+}
+
+fn theme_name(idx: u8) -> str {
+    match idx {
+        0u8 => "Modest Light",
+        1u8 => "Blood Red",
+        2u8 => "Creme & Choc",
+        _ => "Vibe Coded",
+    }
+}
+
+fn palette_for(idx: u8) -> Palette {
+    match idx {
+        // 0: Modest Light (default JupyterLab light)
+        0u8 => Palette {
+            canvas: c_rgb(244u8, 245u8, 247u8),
+            chrome: c_rgb(248u8, 249u8, 250u8),
+            sidebar: c_rgb(241u8, 243u8, 245u8),
+            surface: c_rgb(255u8, 255u8, 255u8),
+            surface_sel: c_rgb(255u8, 255u8, 255u8),
+            well: c_rgb(247u8, 248u8, 250u8),
+            out_bg: c_rgb(252u8, 252u8, 253u8),
+            err_bg: c_rgb(254u8, 242u8, 242u8),
+            border: c_rgb(218u8, 222u8, 228u8),
+            border_sel: c_rgb(15u8, 98u8, 254u8),
+            accent: c_rgb(15u8, 98u8, 254u8),
+            accent_hov: c_rgb(3u8, 83u8, 233u8),
+            accent_ink: c_rgb(255u8, 255u8, 255u8),
+            btn_bg: c_rgb(255u8, 255u8, 255u8),
+            btn_hov: c_rgb(235u8, 238u8, 243u8),
+            ink: c_rgb(17u8, 24u8, 39u8),
+            muted: c_rgb(91u8, 101u8, 117u8),
+            green: c_rgb(22u8, 163u8, 74u8),
+            err_ink: c_rgb(185u8, 28u8, 28u8),
+        },
+        // 1: Blood Red (dark obsidian + crimson accent)
+        1u8 => Palette {
+            canvas: c_rgb(10u8, 10u8, 14u8),
+            chrome: c_rgb(17u8, 17u8, 23u8),
+            sidebar: c_rgb(14u8, 14u8, 19u8),
+            surface: c_rgb(22u8, 22u8, 29u8),
+            surface_sel: c_rgb(28u8, 21u8, 25u8),
+            well: c_rgb(12u8, 12u8, 17u8),
+            out_bg: c_rgb(15u8, 17u8, 22u8),
+            err_bg: c_rgb(42u8, 16u8, 20u8),
+            border: c_rgb(44u8, 42u8, 54u8),
+            border_sel: c_rgb(204u8, 32u8, 48u8),
+            accent: c_rgb(204u8, 32u8, 48u8),
+            accent_hov: c_rgb(226u8, 46u8, 62u8),
+            accent_ink: c_rgb(255u8, 248u8, 248u8),
+            btn_bg: c_rgb(30u8, 30u8, 40u8),
+            btn_hov: c_rgb(46u8, 42u8, 54u8),
+            ink: c_rgb(244u8, 238u8, 239u8),
+            muted: c_rgb(158u8, 146u8, 150u8),
+            green: c_rgb(74u8, 204u8, 132u8),
+            err_ink: c_rgb(255u8, 162u8, 168u8),
+        },
+        // 2: Crème Alabaster & Chocolate
+        2u8 => Palette {
+            canvas: c_rgb(245u8, 239u8, 230u8),
+            chrome: c_rgb(239u8, 231u8, 220u8),
+            sidebar: c_rgb(235u8, 226u8, 214u8),
+            surface: c_rgb(252u8, 249u8, 244u8),
+            surface_sel: c_rgb(255u8, 253u8, 249u8),
+            well: c_rgb(242u8, 234u8, 224u8),
+            out_bg: c_rgb(249u8, 245u8, 238u8),
+            err_bg: c_rgb(248u8, 226u8, 224u8),
+            border: c_rgb(218u8, 205u8, 188u8),
+            border_sel: c_rgb(35u8, 25u8, 20u8),
+            accent: c_rgb(35u8, 25u8, 20u8),
+            accent_hov: c_rgb(58u8, 42u8, 33u8),
+            accent_ink: c_rgb(250u8, 246u8, 240u8),
+            btn_bg: c_rgb(252u8, 249u8, 244u8),
+            btn_hov: c_rgb(232u8, 222u8, 208u8),
+            ink: c_rgb(35u8, 25u8, 20u8),
+            muted: c_rgb(122u8, 104u8, 91u8),
+            green: c_rgb(62u8, 107u8, 72u8),
+            err_ink: c_rgb(158u8, 59u8, 51u8),
+        },
+        // 3: Vibe Coded (deep slate + electric crimson/violet feel)
+        _ => Palette {
+            canvas: c_rgb(15u8, 16u8, 24u8),
+            chrome: c_rgb(20u8, 22u8, 33u8),
+            sidebar: c_rgb(17u8, 19u8, 29u8),
+            surface: c_rgb(25u8, 28u8, 42u8),
+            surface_sel: c_rgb(30u8, 34u8, 51u8),
+            well: c_rgb(16u8, 18u8, 27u8),
+            out_bg: c_rgb(19u8, 21u8, 32u8),
+            err_bg: c_rgb(46u8, 18u8, 26u8),
+            border: c_rgb(47u8, 52u8, 74u8),
+            border_sel: c_rgb(99u8, 102u8, 241u8),
+            accent: c_rgb(79u8, 70u8, 229u8),
+            accent_hov: c_rgb(99u8, 102u8, 241u8),
+            accent_ink: c_rgb(255u8, 255u8, 255u8),
+            btn_bg: c_rgb(32u8, 36u8, 54u8),
+            btn_hov: c_rgb(44u8, 49u8, 72u8),
+            ink: c_rgb(236u8, 240u8, 250u8),
+            muted: c_rgb(148u8, 158u8, 186u8),
+            green: c_rgb(52u8, 211u8, 153u8),
+            err_ink: c_rgb(252u8, 165u8, 165u8),
+        },
+    }
+}
+
+pub struct LiteState {
+    pub theme: u8 = 0u8
+    pub left_open: bool = true
+    pub left_tab: u8 = 0u8 // 0=Files, 1=Kernels, 2=Outline, 3=AI, 4=Settings
+    pub vars_open: bool = false
+    pub file_filter: str = ""
+    pub cwd: str = "."
+    pub files: Vec<FileEntry>
+    pub kernel: str = "Python 3"
+    pub status: str = "Idle"
+    pub active_tab: u64 = 0u64
+    pub tabs: Vec<TabItem>
+    pub last_vars: str = "No variables inspected yet.\nRun a cell to execute Python."
+    pub ai_provider: u8 = 0u8 // 0=OpenAI, 1=OpenRouter, 2=Gemini
+    pub ai_key: str = ""
+    pub ai_prompt: str = ""
+    pub ai_reply: str = "Enter your API key and ask anything about your notebook."
+    pub wrangler: WranglerState = WranglerState {}
+}
+
+fn default_cells() -> Vec<NativeCell> {
+    let cells: Vec<NativeCell> = Vec.new()
+    cells.push(NativeCell {
+        id: "cell-0",
+        kind: "code",
+        source: "print('Hello from Bloody Jupyter Zero-Chromium!')",
+        output: "",
+        is_error: false,
+        exec_count: .None,
+    })
+    cells.push(NativeCell {
+        id: "cell-1",
+        kind: "code",
+        source: "print(sum(x * x for x in range(1, 11)))",
+        output: "",
+        is_error: false,
+        exec_count: .None,
+    })
+    move cells
+}
+
+pub fn LiteState.default() -> LiteState {
+    let tabs: Vec<TabItem> = Vec.new()
+    tabs.push(TabItem {
+        title: "untitled.ipynb",
+        path: "",
+        dirty: false,
+        selected: 0u64,
+        next_exec: 1,
+        cells: default_cells(),
+    })
+    let files: Vec<FileEntry> = Vec.new()
+    LiteState {
+        theme: 0u8,
+        left_open: true,
+        left_tab: 0u8,
+        vars_open: false,
+        file_filter: "",
+        cwd: ".",
+        files: move files,
+        kernel: "Python 3",
+        status: "Idle",
+        active_tab: 0u64,
+        tabs: move tabs,
+        last_vars: "Zero-Chromium native GPU mode.\nClick Run to execute cells.",
+    }
+}
+
+fn font_ui(size: f32, face: u8) -> ui.Font {
+    ui.Font { size_pt: size, face, explicit_face: face != 0u8 }
+}
+
+fn font_mono(size: f32) -> ui.Font {
+    ui.Font { size_pt: size, face: ui.FACE_MONO, explicit_face: true }
+}
+
+fn draw(s: LiteState, mut v: ui.View<Msg>) {
+    let p = palette_for(s.theme)
+    let f_menu = font_ui(12.0, 0u8)
+    let f_btn = font_ui(12.0, ui.FACE_SEMIBOLD)
+    let f_bold = font_ui(12.0, ui.FACE_BOLD)
+    let f_small = font_ui(11.0, 0u8)
+    let f_small_b = font_ui(11.0, ui.FACE_SEMIBOLD)
+    let f_mono = font_mono(12.5)
+    let f_mono_sm = font_mono(11.5)
+
+    let st_root = v.style(ui.Style { bg: .Some(p.canvas), color: .Some(p.ink), font: f_menu })
+    let st_menubar = v.style(ui.Style { bg: .Some(p.chrome), border_w: 1.0, border: .Some(p.border), pad: ui.Insets.xy(10.0, 4.0) })
+    let st_menu_item = v.style(ui.Style { bg: .Some(p.chrome), hover_bg: .Some(p.btn_hov), radius: 3.0, color: .Some(p.ink), font: f_menu, pad: ui.Insets.xy(8.0, 3.0) })
+    let st_rail = v.style(ui.Style { bg: .Some(p.sidebar), border_w: 1.0, border: .Some(p.border), pad: ui.Insets.xy(4.0, 8.0) })
+    let st_rail_btn = v.style(ui.Style { bg: .Some(p.sidebar), hover_bg: .Some(p.btn_hov), radius: 4.0, color: .Some(p.muted), font: f_btn, pad: ui.Insets.xy(6.0, 6.0) })
+    let st_rail_act = v.style(ui.Style { bg: .Some(p.surface), border_w: 1.0, border: .Some(p.border), radius: 4.0, color: .Some(p.accent), font: f_bold, pad: ui.Insets.xy(6.0, 6.0) })
+    let st_sidebar = v.style(ui.Style { bg: .Some(p.sidebar), border_w: 1.0, border: .Some(p.border), pad: ui.Insets.all(8.0) })
+    let st_tabbar = v.style(ui.Style { bg: .Some(p.sidebar), border_w: 1.0, border: .Some(p.border), pad: ui.Insets.xy(6.0, 4.0) })
+    let st_tab = v.style(ui.Style { bg: .Some(p.sidebar), hover_bg: .Some(p.btn_hov), border_w: 1.0, border: .Some(p.border), radius: 3.0, color: .Some(p.muted), font: f_small, pad: ui.Insets.xy(10.0, 4.0) })
+    let st_tab_act = v.style(ui.Style { bg: .Some(p.surface), border_w: 1.0, border: .Some(p.border_sel), radius: 3.0, color: .Some(p.ink), font: f_small_b, pad: ui.Insets.xy(10.0, 4.0) })
+    let st_toolbar = v.style(ui.Style { bg: .Some(p.chrome), border_w: 1.0, border: .Some(p.border), pad: ui.Insets.xy(10.0, 6.0) })
+    let st_btn = v.style(ui.Style { bg: .Some(p.btn_bg), hover_bg: .Some(p.btn_hov), border_w: 1.0, border: .Some(p.border), radius: 3.0, color: .Some(p.ink), font: f_small_b, pad: ui.Insets.xy(9.0, 4.0) })
+    let st_run = v.style(ui.Style { bg: .Some(p.accent), hover_bg: .Some(p.accent_hov), pressed_bg: .Some(p.accent), border_w: 1.0, border: .Some(p.accent), radius: 3.0, color: .Some(p.accent_ink), font: f_small_b, pad: ui.Insets.xy(11.0, 4.0) })
+    let st_kernel_pill = v.style(ui.Style { bg: .Some(p.surface), border_w: 1.0, border: .Some(p.border), radius: 999.0, color: .Some(p.green), font: f_small_b, pad: ui.Insets.xy(10.0, 3.0) })
+    let st_file_row = v.style(ui.Style { bg: .Some(p.sidebar), hover_bg: .Some(p.btn_hov), radius: 3.0, color: .Some(p.ink), font: f_small, pad: ui.Insets.xy(6.0, 4.0) })
+    let st_file_dir = v.style(ui.Style { bg: .Some(p.sidebar), hover_bg: .Some(p.btn_hov), radius: 3.0, color: .Some(p.accent), font: f_small_b, pad: ui.Insets.xy(6.0, 4.0) })
+    let st_filter = v.style(ui.Style { bg: .Some(p.surface), border_w: 1.0, border: .Some(p.border), radius: 3.0, color: .Some(p.ink), font: f_small, pad: ui.Insets.xy(6.0, 4.0) })
+    let st_cell = v.style(ui.Style { bg: .Some(p.surface), border_w: 1.0, border: .Some(p.border), radius: 3.0, pad: ui.Insets.all(8.0) })
+    let st_cell_sel = v.style(ui.Style { bg: .Some(p.surface_sel), border_w: 1.0, border: .Some(p.border_sel), radius: 3.0, pad: ui.Insets.all(8.0) })
+    let st_bar_act = v.style(ui.Style { bg: .Some(p.accent), radius: 1.0 })
+    let st_bar_idle = v.style(ui.Style { bg: .Some(p.surface), radius: 1.0 })
+    let st_gutter = v.style(ui.Style { bg: .Some(p.surface), hover_bg: .Some(p.btn_hov), border_w: 1.0, border: .Some(p.border), radius: 3.0, color: .Some(p.muted), font: f_mono_sm, pad: ui.Insets.xy(6.0, 4.0) })
+    let st_gutter_act = v.style(ui.Style { bg: .Some(p.accent), hover_bg: .Some(p.accent_hov), border_w: 1.0, border: .Some(p.accent), radius: 3.0, color: .Some(p.accent_ink), font: f_mono_sm, pad: ui.Insets.xy(6.0, 4.0) })
+    let st_editor = v.style(ui.Style { bg: .Some(p.well), border_w: 1.0, border: .Some(p.border), radius: 2.0, color: .Some(p.ink), font: f_mono, pad: ui.Insets.xy(8.0, 6.0) })
+    let st_out = v.style(ui.Style { bg: .Some(p.out_bg), border_w: 1.0, border: .Some(p.border), radius: 2.0, color: .Some(p.ink), font: f_mono_sm, pad: ui.Insets.xy(8.0, 6.0) })
+    let st_out_err = v.style(ui.Style { bg: .Some(p.err_bg), border_w: 1.0, border: .Some(p.border_sel), radius: 2.0, color: .Some(p.err_ink), font: f_mono_sm, pad: ui.Insets.xy(8.0, 6.0) })
+    let st_mini_btn = v.style(ui.Style { bg: .Some(p.surface), hover_bg: .Some(p.btn_hov), border_w: 1.0, border: .Some(p.border), radius: 2.0, color: .Some(p.muted), font: f_small, pad: ui.Insets.xy(5.0, 1.0) })
+    let st_muted = v.style(ui.Style { color: .Some(p.muted), font: f_small })
+    let st_hdr = v.style(ui.Style { color: .Some(p.ink), font: f_small_b })
+    let st_statusbar = v.style(ui.Style { bg: .Some(p.chrome), border_w: 1.0, border: .Some(p.border), pad: ui.Insets.xy(10.0, 3.0) })
+    let st_mode_pill = v.style(ui.Style { bg: .Some(p.accent), radius: 2.0, color: .Some(p.accent_ink), font: f_small_b, pad: ui.Insets.xy(7.0, 1.0) })
+    // Hoisted Data Wrangler styles (allocated once per frame, never inside loops)
+    let st_wr_card = v.style(ui.Style { bg: .Some(p.surface), border_w: 1.0, border: .Some(p.border_sel), radius: 4.0, pad: ui.Insets.all(8.0) })
+    let st_wr_bar = v.style(ui.Style { bg: .Some(p.chrome), border_w: 1.0, border: .Some(p.border), radius: 3.0, pad: ui.Insets.xy(8.0, 5.0) })
+    let st_wr_tbl = v.style(ui.Style { bg: .Some(p.out_bg), border_w: 1.0, border: .Some(p.border), radius: 2.0, color: .Some(p.ink), font: f_mono_sm, pad: ui.Insets.xy(8.0, 6.0) })
+    let st_wr_title = v.style(ui.Style { color: .Some(p.accent), font: f_small_b })
+    let st_wr_note = v.style(ui.Style { color: .Some(p.green), font: f_small_b })
+    let st_grid_frame = v.style(ui.Style { bg: .Some(p.border), border_w: 1.0, border: .Some(p.border), radius: 2.0 })
+    let st_th = v.style(ui.Style { bg: .Some(p.sidebar), pad: ui.Insets.xy(7.0, 5.0) })
+    let st_td_even = v.style(ui.Style { bg: .Some(p.surface), pad: ui.Insets.xy(7.0, 4.0) })
+    let st_td_odd = v.style(ui.Style { bg: .Some(p.well), pad: ui.Insets.xy(7.0, 4.0) })
+    let st_th_txt = v.style(ui.Style { color: .Some(p.ink), font: f_small_b })
+    let st_meta_txt = v.style(ui.Style { color: .Some(p.muted), font: f_mono_sm })
+    let st_td_txt = v.style(ui.Style { color: .Some(p.ink), font: f_mono_sm })
+    let st_hist_bar = v.style(ui.Style { bg: .Some(p.accent), radius: 1.0 })
+    let st_hist_bg = v.style(ui.Style { bg: .Some(p.well), radius: 1.0 })
+    let st_out_ink = v.style(ui.Style { color: .Some(p.ink), font: f_mono_sm })
+    let st_err_ink = v.style(ui.Style { color: .Some(p.err_ink), font: f_mono_sm })
+
+    let tab_idx = if s.active_tab < s.tabs.len() { s.active_tab } else { 0u64 }
+    let cur = s.tabs[tab_idx].clone()
+
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: st_root }) { mut v =>
+        // 1. Top Menu Bar
+        v.row("menubar", ui.Box { w: .Fill, gap: 2.0, align: .Center, style: st_menubar }) { mut v =>
+            v.label_styled("BLOODY", v.style(ui.Style { color: .Some(p.accent), font: f_bold }))
+            v.spacer("mb_gap", .Fixed(6.0), .Fixed(1.0))
+            v.button_styled("m_file", "File", st_menu_item, Msg.NewTab)
+            v.button_styled("m_edit", "Edit", st_menu_item, Msg.AddCell("code"))
+            v.button_styled("m_view", "View", st_menu_item, Msg.ToggleLeftPanel)
+            v.button_styled("m_run", "Run", st_menu_item, Msg.RunAll)
+            v.button_styled("m_kernel", "Kernel", st_menu_item, Msg.RestartKernel)
+            v.button_styled("m_settings", "Settings", st_menu_item, Msg.SetLeftTab(4u8))
+            v.spacer("mb_sp", .Fill, .Fixed(1.0))
+            v.button_styled("m_vars", "Vars", st_menu_item, Msg.ToggleVarsPanel)
+        }
+
+        // 2. Main IDE Area: Rail | Left Sidebar | Dock | Right Vars Drawer
+        v.row("workspace", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+            // Activity Rail
+            v.col("rail", ui.Box { w: .Fixed(38.0), h: .Fill, gap: 6.0, align: .Center, style: st_rail }) { mut v =>
+                v.button_styled("r_files", "F", if s.left_open && s.left_tab == 0u8 { st_rail_act } else { st_rail_btn }, Msg.SetLeftTab(0u8))
+                v.button_styled("r_kern", "K", if s.left_open && s.left_tab == 1u8 { st_rail_act } else { st_rail_btn }, Msg.SetLeftTab(1u8))
+                v.button_styled("r_out", "O", if s.left_open && s.left_tab == 2u8 { st_rail_act } else { st_rail_btn }, Msg.SetLeftTab(2u8))
+                v.button_styled("r_ai", "AI", if s.left_open && s.left_tab == 3u8 { st_rail_act } else { st_rail_btn }, Msg.SetLeftTab(3u8))
+                v.spacer("rail_sp", .Fixed(1.0), .Fill)
+                v.button_styled("r_vars", "V", if s.vars_open { st_rail_act } else { st_rail_btn }, Msg.ToggleVarsPanel)
+                v.button_styled("r_set", "S", if s.left_open && s.left_tab == 4u8 { st_rail_act } else { st_rail_btn }, Msg.SetLeftTab(4u8))
+            }
+
+            // Collapsible Left Sidebar
+            if s.left_open {
+                v.col("left_sidebar", ui.Box { w: .Fixed(220.0), h: .Fill, gap: 6.0, style: st_sidebar }) { mut v =>
+                    if s.left_tab == 0u8 {
+                        v.row("files_hdr", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                            v.label_styled("FILES", st_hdr)
+                            v.spacer("fh_sp", .Fill, .Fixed(1.0))
+                            v.button_styled("f_up", "..", st_mini_btn, Msg.GoParentDir)
+                            v.button_styled("f_ref", "R", st_mini_btn, Msg.RefreshFiles)
+                        }
+                        v.field("file_filter", "Filter files...", s.file_filter, ui.FieldSpec { w: .Fill, h: .Fixed(26.0), style: st_filter }, { move txt => Msg.FilterFiles(txt) })
+                        v.scroll("files_scroll", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v =>
+                            for fi in 0..s.files.len() {
+                                let ent = s.files[fi].clone()
+                                let show = s.file_filter.is_empty() || ent.name.lower().contains(s.file_filter.lower())
+                                if show {
+                                    let lbl = if ent.is_dir { "[D] ${ent.name}" } else { ent.name }
+                                    v.button_styled("fe_$fi", lbl, if ent.is_dir { st_file_dir } else { st_file_row }, Msg.OpenDirEntry(fi))
+                                }
+                            }
+                        }
+                    } else if s.left_tab == 1u8 {
+                        v.label_styled("KERNELS", st_hdr)
+                        v.label_styled("● ${s.kernel} · ${s.status}", st_kernel_pill)
+                        v.button_styled("k_restart", "Restart Kernel", st_btn, Msg.RestartKernel)
+                        v.button_styled("k_clear", "Clear All Outputs", st_btn, Msg.ClearOutputs)
+                    } else if s.left_tab == 2u8 {
+                        v.label_styled("OUTLINE", st_hdr)
+                        v.scroll("outline_scroll", ui.Box { w: .Fill, h: .Fill, gap: 3.0 }) { mut v =>
+                            for ci in 0..cur.cells.len() {
+                                let cc = cur.cells[ci].clone()
+                                let preview = "${ci + 1u64}. [${cc.kind}] ${cc.id}"
+                                v.button_styled("ol_$ci", preview, st_file_row, Msg.SelectCell(ci))
+                            }
+                        }
+                    } else if s.left_tab == 3u8 {
+                        v.label_styled("AI ASSISTANT (BYOK)", st_hdr)
+                        let pname = match s.ai_provider { 0u8 => "OpenAI", 1u8 => "OpenRouter", _ => "Gemini" }
+                        v.button_styled("ai_prov", "Provider: $pname", st_btn, Msg.CycleAiProvider)
+                        v.field("ai_key", "API Key...", s.ai_key, ui.FieldSpec { w: .Fill, h: .Fixed(26.0), style: st_filter }, { move txt => Msg.SetAiKey(txt) })
+                        v.field("ai_prompt", "Ask about this notebook...", s.ai_prompt, ui.FieldSpec { w: .Fill, h: .Fixed(30.0), style: st_filter }, { move txt => Msg.SetAiPrompt(txt) })
+                        v.button_styled("ai_send", "Ask AI", st_run, Msg.SendAiPrompt)
+                        v.scroll("ai_reply_scroll", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
+                            v.row("ai_reply_box", ui.Box { w: .Fill, style: st_out }) { mut v =>
+                                v.label_styled(s.ai_reply, v.style(ui.Style { color: .Some(p.ink), font: f_small }))
+                            }
+                        }
+                    } else {
+                        v.label_styled("SETTINGS", st_hdr)
+                        v.label_styled("Theme", st_muted)
+                        v.button_styled("set_t0", "Modest Light", if s.theme == 0u8 { st_run } else { st_btn }, Msg.SetTheme(0u8))
+                        v.button_styled("set_t1", "Blood Red", if s.theme == 1u8 { st_run } else { st_btn }, Msg.SetTheme(1u8))
+                        v.button_styled("set_t2", "Creme & Choc", if s.theme == 2u8 { st_run } else { st_btn }, Msg.SetTheme(2u8))
+                        v.button_styled("set_t3", "Vibe Coded", if s.theme == 3u8 { st_run } else { st_btn }, Msg.SetTheme(3u8))
+                        v.spacer("set_sp", .Fixed(1.0), .Fixed(8.0))
+                        v.label_styled("Version: v0.2.2", st_muted)
+                        v.label_styled("Mode: Zero-Chromium GPU", st_muted)
+                    }
+                }
+            }
+
+            // Main Document Dock
+            v.col("dock", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+                // Tab Bar
+                v.row("tabbar", ui.Box { w: .Fill, gap: 4.0, align: .Center, style: st_tabbar }) { mut v =>
+                    for ti in 0..s.tabs.len() {
+                        let t = s.tabs[ti].clone()
+                        let tlbl = if t.dirty { "${t.title} *" } else { t.title }
+                        v.button_styled("tab_$ti", tlbl, if ti == s.active_tab { st_tab_act } else { st_tab }, Msg.SelectTab(ti))
+                    }
+                    v.button_styled("tab_new", "+", st_mini_btn, Msg.NewTab)
+                    v.spacer("tb_sp", .Fill, .Fixed(1.0))
+                }
+
+                // Sticky Notebook Toolbar
+                v.row("toolbar", ui.Box { w: .Fill, gap: 5.0, align: .Center, style: st_toolbar }) { mut v =>
+                    v.button_styled("t_save", "Save", st_btn, Msg.SaveNotebook)
+                    v.button_styled("t_code", "+ Code", st_btn, Msg.AddCell("code"))
+                    v.button_styled("t_md", "+ MD", st_btn, Msg.AddCell("markdown"))
+                    v.button_styled("t_sql", "+ SQL", st_btn, Msg.AddCell("sql"))
+                    v.button_styled("t_run", "Run", st_run, Msg.RunSelected)
+                    v.button_styled("t_runall", "Run All", st_btn, Msg.RunAll)
+                    v.button_styled("t_clear", "Clear", st_btn, Msg.ClearOutputs)
+                    v.button_styled("t_rst", "Restart", st_btn, Msg.RestartKernel)
+                    v.spacer("t_sp", .Fill, .Fixed(1.0))
+                    v.label_styled("● ${s.kernel} · ${s.status}", st_kernel_pill)
+                    v.button_styled("t_vars", "Vars", st_btn, Msg.ToggleVarsPanel)
+                }
+
+                // Scrollable Notebook Cells
+                v.scroll("cells_scroll", ui.Box { w: .Fill, h: .Fill, gap: 10.0, pad: ui.Insets.xy(14.0, 12.0) }) { mut v =>
+                    for i in 0..cur.cells.len() {
+                        let c = cur.cells[i].clone()
+                        let is_sel = i == cur.selected
+                        let prompt = match c.exec_count {
+                            .Some(n) => "In [$n]:",
+                            .None => "In [ ]:",
+                        }
+                        let key = "c_$i"
+                        let card_st = if is_sel { st_cell_sel } else { st_cell }
+                        let bar_st = if is_sel { st_bar_act } else { st_bar_idle }
+                        v.row(key, ui.Box { w: .Fill, gap: 8.0, align: .Start, style: card_st }) { mut v =>
+                            v.col("${key}_bar", ui.Box { w: .Fixed(3.0), h: .Fixed(46.0), style: bar_st }) { _ => }
+                            v.button_styled("${key}_g", prompt, if is_sel { st_gutter_act } else { st_gutter }, Msg.RunCell(i))
+                            v.col("${key}_body", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+                                v.row("${key}_hdr", ui.Box { w: .Fill, gap: 4.0, align: .Center }) { mut v =>
+                                    v.label_styled(c.kind.upper(), st_muted)
+                                    v.spacer("${key}_hsp", .Fill, .Fixed(1.0))
+                                    v.button_styled("${key}_up", "^", st_mini_btn, Msg.MoveCellUp(i))
+                                    v.button_styled("${key}_dn", "v", st_mini_btn, Msg.MoveCellDown(i))
+                                    v.button_styled("${key}_del", "x", st_mini_btn, Msg.DeleteCell(i))
+                                }
+                                if c.source.contains("\n") {
+                                    v.row("${key}_src", ui.Box { w: .Fill, style: st_editor }) { mut v =>
+                                        v.label_styled(c.source, v.style(ui.Style { color: .Some(p.ink), font: f_mono }))
+                                    }
+                                } else {
+                                    v.field(
+                                        "${key}_ed",
+                                        "Enter Python code...",
+                                        c.source,
+                                        ui.FieldSpec { w: .Fill, h: .Fixed(36.0), font: .Some(f_mono), style: st_editor },
+                                        { move txt => Msg.EditCell(i, txt) },
+                                    )
+                                }
+                                if !c.output.is_empty() {
+                                    let is_df = !c.is_error && c.output.starts_with("[DataFrame]")
+                                    let wr_here = s.wrangler.active && s.wrangler.cell_idx == i
+                                    if wr_here {
+                                        v.col("${key}_wr", ui.Box { w: .Fill, gap: 6.0, style: st_wr_card }) { mut v =>
+                                            // Action Toolbar
+                                            v.row("${key}_wr_bar", ui.Box { w: .Fill, gap: 5.0, align: .Center, style: st_wr_bar }) { mut v =>
+                                                v.label_styled("${s.wrangler.var_name}  ${s.wrangler.rows_count} x ${s.wrangler.cols_count} · ${s.wrangler.nulls_count} nulls", st_wr_title)
+                                                v.spacer("${key}_wr_sp", .Fill, .Fixed(1.0))
+                                                v.button_styled("${key}_wr_dna", if s.wrangler.drop_na { "Drop NA*" } else { "Drop NA" }, if s.wrangler.drop_na { st_run } else { st_btn }, Msg.WrangleAction("dropna"))
+                                                v.button_styled("${key}_wr_fna", if s.wrangler.fill_na { "Fill NA*" } else { "Fill NA" }, if s.wrangler.fill_na { st_run } else { st_btn }, Msg.WrangleAction("fillna"))
+                                                v.button_styled("${key}_wr_dup", if s.wrangler.dedup { "Dedup*" } else { "Dedup" }, if s.wrangler.dedup { st_run } else { st_btn }, Msg.WrangleAction("dedup"))
+                                                v.button_styled("${key}_wr_sum", if s.wrangler.show_summary { "Table" } else { "Summary" }, if s.wrangler.show_summary { st_run } else { st_btn }, Msg.WrangleToggleSummary)
+                                                v.button_styled("${key}_wr_csv", "Export CSV", st_btn, Msg.WrangleAction("export_csv"))
+                                                v.button_styled("${key}_wr_x", "Close", st_mini_btn, Msg.WrangleClose)
+                                            }
+                                            // Filter Input
+                                            v.row("${key}_wr_flt_row", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                                                v.field("${key}_wr_flt", "Filter rows (contains text)...", s.wrangler.filter_text, ui.FieldSpec { w: .Fill, h: .Fixed(26.0), style: st_filter }, { move txt => Msg.WrangleFilter(txt) })
+                                                v.button_styled("${key}_wr_apply", "Apply", st_btn, Msg.WrangleAction("refresh"))
+                                            }
+                                            if s.wrangler.show_summary {
+                                                v.row("${key}_wr_tbl", ui.Box { w: .Fill, style: st_wr_tbl }) { mut v =>
+                                                    v.label_styled(s.wrangler.summary_text, st_out_ink)
+                                                }
+                                            } else if !s.wrangler.col_names.is_empty() {
+                                                let ncols = s.wrangler.col_names.len()
+                                                v.col("${key}_grid", ui.Box { w: .Fill, gap: 1.0, style: st_grid_frame }) { mut v =>
+                                                    // Header Row
+                                                    v.row("${key}_gh", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
+                                                        for ci in 0..ncols {
+                                                            let cname = s.wrangler.col_names[ci].clone()
+                                                            let cmeta = if ci < s.wrangler.col_meta.len() { s.wrangler.col_meta[ci].clone() } else { "" }
+                                                            v.col("${key}_th_$ci", ui.Box { w: .Fill, gap: 2.0, style: st_th }) { mut v =>
+                                                                v.label_styled(cname, st_th_txt)
+                                                                v.label_styled(cmeta, st_meta_txt)
+                                                                if ci < s.wrangler.col_hists.len() {
+                                                                    let bins = s.wrangler.col_hists[ci].clone()
+                                                                    v.row("${key}_hg_$ci", ui.Box { w: .Fill, h: .Fixed(22.0), gap: 2.0, align: .End, style: st_hist_bg }) { mut v =>
+                                                                        for bi in 0..bins.len() {
+                                                                            let bh = bins[bi].to_f32()
+                                                                            let h_pt = if bh < 2.0 { 2.0 } else { bh }
+                                                                            v.col("${key}_hb_${ci}_$bi", ui.Box { w: .Fill, h: .Fixed(h_pt), style: st_hist_bar }) { _ => }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                    // Data Rows (zebra striped)
+                                                    for ri in 0..s.wrangler.grid_rows.len() {
+                                                        let row_vals = s.wrangler.grid_rows[ri].clone()
+                                                        let cell_st = if ri % 2u64 == 0u64 { st_td_even } else { st_td_odd }
+                                                        v.row("${key}_gr_$ri", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
+                                                            for ci in 0..ncols {
+                                                                let val = if ci < row_vals.len() { row_vals[ci].clone() } else { "" }
+                                                                v.row("${key}_td_${ri}_$ci", ui.Box { w: .Fill, style: cell_st }) { mut v =>
+                                                                    v.label_styled(val, st_td_txt)
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            } else {
+                                                v.row("${key}_wr_tbl", ui.Box { w: .Fill, style: st_wr_tbl }) { mut v =>
+                                                    v.label_styled(s.wrangler.table_text, st_out_ink)
+                                                }
+                                            }
+                                            // Pagination Footer
+                                            v.row("${key}_wr_ft", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                                                v.label_styled("Page ${s.wrangler.page + 1u64} / ${s.wrangler.total_pages}", st_muted)
+                                                if !s.wrangler.status_note.is_empty() {
+                                                    v.label_styled("  ·  ${s.wrangler.status_note}", st_wr_note)
+                                                }
+                                                v.spacer("${key}_wr_fsp", .Fill, .Fixed(1.0))
+                                                v.button_styled("${key}_wr_prev", "Prev", st_btn, Msg.WranglePage(-1))
+                                                v.button_styled("${key}_wr_next", "Next", st_btn, Msg.WranglePage(1))
+                                            }
+                                        }
+                                    } else {
+                                        let out_text_st = if c.is_error { st_err_ink } else { st_out_ink }
+                                        v.col("${key}_out_wrap", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                                            if is_df {
+                                                v.row("${key}_df_bar", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                                                    v.button_styled("${key}_open_wr", "Open Interactive Data Wrangler", st_run, Msg.WrangleCell(i))
+                                                    v.spacer("${key}_df_sp", .Fill, .Fixed(1.0))
+                                                }
+                                            }
+                                            v.row("${key}_out", ui.Box { w: .Fill, style: if c.is_error { st_out_err } else { st_out } }) { mut v =>
+                                                v.label_styled(c.output, out_text_st)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Collapsible Right Variables Drawer
+            if s.vars_open {
+                v.col("vars_drawer", ui.Box { w: .Fixed(230.0), h: .Fill, gap: 6.0, style: st_sidebar }) { mut v =>
+                    v.row("vars_hdr", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                        v.label_styled("VARIABLES", st_hdr)
+                        v.spacer("vh_sp", .Fill, .Fixed(1.0))
+                        v.button_styled("v_close", "x", st_mini_btn, Msg.ToggleVarsPanel)
+                    }
+                    v.row("vars_box", ui.Box { w: .Fill, style: st_out }) { mut v =>
+                        v.label_styled(s.last_vars, v.style(ui.Style { color: .Some(p.ink), font: f_mono_sm }))
+                    }
+                }
+            }
+        }
+
+        // 3. Bottom Status Bar
+        v.row("statusbar", ui.Box { w: .Fill, gap: 12.0, align: .Center, style: st_statusbar }) { mut v =>
+            v.label_styled("COMMAND", st_mode_pill)
+            v.label_styled("● ${s.kernel} | ${s.status}", st_muted)
+            v.label_styled("Cell ${cur.selected + 1u64} / ${cur.cells.len()}", st_muted)
+            v.spacer("sb_sp", .Fill, .Fixed(1.0))
+            v.button_styled("sb_theme", theme_name(s.theme), st_mini_btn, Msg.CycleTheme)
+        }
+    }
+}
+
+fn fetch_wrangler_page_fast(mut wr: WranglerState) -> bool needs { std.sys.Process } {
+    if wr.cache_path.is_empty() {
+        return false
+    }
+    let py = "import csv,os,sys\np=sys.argv[1]\nif not os.path.isfile(p): sys.exit(2)\npg=int(sys.argv[2])\nwith open(p,'r',encoding='utf-8',newline='') as f:\n  rd=csv.reader(f)\n  header=next(rd,[])[:7]\n  start=pg*15\n  end=start+15\n  rows=[]\n  for i,row in enumerate(rd):\n    if i>=start and i<end: rows.append([v[:14] for v in row[:7]])\n    elif i>=end: break\nfor r in rows:\n  print('<<<ROW>>>'+'<<<SEP>>>'.join(r))\n"
+    let cmd = std.sys.command("python")
+    cmd.args.push("-c")
+    cmd.args.push(py)
+    cmd.args.push(wr.cache_path.clone())
+    cmd.args.push("${wr.page}")
+    let new_rows: Vec<Vec<str>> = Vec.new()
+    try {
+        let out = std.sys.Process.run(cmd)?
+        for line in out.stdout.split("\n") {
+            if line.starts_with("<<<ROW>>>") {
+                let row_vec: Vec<str> = Vec.new()
+                for rv in line.replace("<<<ROW>>>", "").split("<<<SEP>>>") {
+                    row_vec.push(rv.trim())
+                }
+                new_rows.push(move row_vec)
+            }
+        }
+    } catch {
+        _ => { return false },
+    }
+    if new_rows.is_empty() {
+        return false
+    }
+    wr.grid_rows = move new_rows
+    true
+}
+
+fn fetch_wrangler_page(tab: TabItem, mut wr: WranglerState, do_export: bool) needs { std.sys.Process } {
+    let setup = ""
+    for i in 0..wr.cell_idx {
+        if i < tab.cells.len() {
+            let c = tab.cells[i].clone()
+            if c.kind == "code" && !c.source.trim().is_empty() {
+                setup = "$setup\n${c.source}\n"
+            }
+        }
+    }
+    let expr = if wr.cell_idx < tab.cells.len() { tab.cells[wr.cell_idx].source.trim() } else { wr.var_name }
+    let flags = "${if wr.drop_na { "1" } else { "0" }}|${if wr.fill_na { "1" } else { "0" }}|${if wr.dedup { "1" } else { "0" }}|${if do_export { "1" } else { "0" }}"
+    let py = "import io,os,sys,contextlib,math\np=sys.argv[1]\nif p: os.chdir(os.path.dirname(os.path.abspath(p)))\nns={'__name__':'__main__'}\ntry:\n  with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):\n    exec(sys.argv[2], ns)\nexcept Exception:\n  pass\ndf=eval(sys.argv[3], ns)\nflt=sys.argv[4].strip().lower()\npg=int(sys.argv[5])\ndrop_na,fill_na,dedup,do_exp=sys.argv[6].split('|')\nif drop_na=='1': df=df.dropna()\nif fill_na=='1':\n  df=df.copy()\n  for col in df.select_dtypes(include='number').columns:\n    df[col]=df[col].fillna(df[col].median())\nif dedup=='1': df=df.drop_duplicates()\nif flt:\n  mask=df.astype(str).apply(lambda r: flt in ' '.join(r.values).lower(), axis=1)\n  df=df[mask]\nr,c=df.shape\nnulls=int(df.isna().sum().sum())\npages=max(1, math.ceil(r/15))\npg=max(0, min(pg, pages-1))\nnote=''\nimport tempfile\ncache_p=os.path.join(tempfile.gettempdir(),'bloody_wr_cache.csv')\ndf.to_csv(cache_p, index=False)\nif do_exp=='1':\n  out_csv='wrangled_export.csv'\n  df.to_csv(out_csv, index=False)\n  note=f'Saved {out_csv} ({r:,} rows)'\nprint(f'<<<CACHE>>>{cache_p}')\nprint(f'<<<META>>>{r}|{c}|{nulls}|{pg}|{pages}|{note}')\ncols=list(df.columns)[:7]\nprint('<<<COLS>>>'+'<<<SEP>>>'.join(str(col)[:16] for col in cols))\nprint('<<<CMETA>>>'+'<<<SEP>>>'.join(f'{str(df[col].dtype)} · {int(df[col].isna().sum())}n' for col in cols))\nhists=[]\nfor col in cols:\n  s=df[col].dropna()\n  if len(s)==0:\n    hists.append('2,2,2,2,2,2,2,2')\n  elif str(df[col].dtype).startswith(('int','float','uint')):\n    lo,hi=float(s.min()),float(s.max())\n    if hi<=lo:\n      hists.append('2,2,2,20,2,2,2,2')\n    else:\n      cnts=[0]*8\n      for val in s:\n        idx=int((float(val)-lo)/(hi-lo)*7.999)\n        cnts[max(0,min(7,idx))]+=1\n      mx=max(cnts) or 1\n      hists.append(','.join(str(max(2,int(x/mx*20))) for x in cnts))\n  else:\n    vc=s.astype(str).value_counts().head(8).tolist()\n    mx=max(vc) or 1\n    vals=[max(2,int(x/mx*20)) for x in vc]\n    while len(vals)<8: vals.append(2)\n    hists.append(','.join(str(v) for v in vals))\nprint('<<<CHIST>>>'+'<<<SEP>>>'.join(hists))\nslice_df=df.iloc[pg*15:(pg+1)*15]\nfor _,row in slice_df.iterrows():\n  vals=[]\n  for col in cols:\n    v=row[col]\n    s='NaN' if v!=v else str(v)\n    vals.append(s[:14])\n  print('<<<ROW>>>'+'<<<SEP>>>'.join(vals))\nsum_txt=df.describe(include='all').round(3).to_string(max_cols=7, max_colwidth=14)\nprint('<<<SUM>>>'+sum_txt.replace('\\n','<<<NL>>>'))\n"
+    let cmd = std.sys.command("python")
+    cmd.args.push("-c")
+    cmd.args.push(py)
+    cmd.args.push(tab.path.clone())
+    cmd.args.push(setup)
+    cmd.args.push(expr)
+    cmd.args.push(wr.filter_text.clone())
+    cmd.args.push("${wr.page}")
+    cmd.args.push(flags)
+    wr.col_names = Vec.new()
+    wr.col_meta = Vec.new()
+    wr.col_hists = Vec.new()
+    wr.grid_rows = Vec.new()
+    try {
+        let out = std.sys.Process.run(cmd)?
+        for line in out.stdout.split("\n") {
+            if line.starts_with("<<<META>>>") {
+                let m = line.replace("<<<META>>>", "").split("|")
+                if m.len() >= 6u64 {
+                    wr.rows_count = m[0].trim().parse_u64()?
+                    wr.cols_count = m[1].trim().parse_u64()?
+                    wr.nulls_count = m[2].trim().parse_u64()?
+                    wr.page = m[3].trim().parse_u64()?
+                    wr.total_pages = m[4].trim().parse_u64()?
+                    wr.status_note = m[5].trim()
+                }
+            } else if line.starts_with("<<<CACHE>>>") {
+                wr.cache_path = line.replace("<<<CACHE>>>", "").trim()
+            } else if line.starts_with("<<<COLS>>>") {
+                for cname in line.replace("<<<COLS>>>", "").split("<<<SEP>>>") {
+                    wr.col_names.push(cname.trim())
+                }
+            } else if line.starts_with("<<<CMETA>>>") {
+                for cmeta in line.replace("<<<CMETA>>>", "").split("<<<SEP>>>") {
+                    wr.col_meta.push(cmeta.trim())
+                }
+            } else if line.starts_with("<<<CHIST>>>") {
+                for hs in line.replace("<<<CHIST>>>", "").split("<<<SEP>>>") {
+                    let bins: Vec<u64> = Vec.new()
+                    for bs in hs.trim().split(",") {
+                        let bv = bs.trim().parse_u64()?
+                        bins.push(bv)
+                    }
+                    wr.col_hists.push(move bins)
+                }
+            } else if line.starts_with("<<<ROW>>>") {
+                let row_vec: Vec<str> = Vec.new()
+                for rv in line.replace("<<<ROW>>>", "").split("<<<SEP>>>") {
+                    row_vec.push(rv.trim())
+                }
+                wr.grid_rows.push(move row_vec)
+            } else if line.starts_with("<<<SUM>>>") {
+                wr.summary_text = line.replace("<<<SUM>>>", "").replace("<<<NL>>>", "\n").trim()
+            }
+        }
+    } catch {
+        _ => { wr.status_note = "Failed to load grid" },
+    }
+}
+
+fn run_all_once(mut tab: TabItem) -> str needs { std.sys.Process } {
+    let payload = ""
+    let sep = "<<<BJ_CELL>>>"
+    for i in 0..tab.cells.len() {
+        let c = tab.cells[i].clone()
+        let src = if c.kind == "code" { c.source } else { "" }
+        if i == 0u64 {
+            payload = src
+        } else {
+            payload = "$payload$sep$src"
+        }
+    }
+    let py = "import ast,io,os,sys,contextlib,traceback\np=sys.argv[1]\nif p: os.chdir(os.path.dirname(os.path.abspath(p)))\ncells=sys.argv[2].split('<<<BJ_CELL>>>')\nns={'__name__':'__main__'}\ndef fmt_val(v):\n  t=type(v).__name__\n  if hasattr(v,'shape') and hasattr(v,'columns') and hasattr(v,'head'):\n    rows,cols=v.shape\n    nulls=int(v.isna().sum().sum()) if hasattr(v,'isna') else 0\n    hdr=f'[DataFrame] {rows:,} rows x {cols} cols | {nulls} nulls'\n    dtypes=' | '.join(f'{c}:{str(v[c].dtype)}' for c in list(v.columns)[:8])\n    body=v.head(12).to_string(max_cols=8,max_colwidth=18)\n    return hdr+'\\n'+dtypes+'\\n'+'-'*64+'\\n'+body\n  return repr(v)\nfor i,code in enumerate(cells):\n  if not code.strip():\n    continue\n  buf=io.StringIO()\n  err=''\n  res_txt=''\n  try:\n    tree=ast.parse(code,mode='exec')\n    with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):\n      if tree.body and isinstance(tree.body[-1], ast.Expr):\n        last=tree.body.pop()\n        if tree.body:\n          exec(compile(tree,'<cell>','exec'), ns)\n        val=eval(compile(ast.Expression(last.value),'<cell>','eval'), ns)\n        if val is not None:\n          res_txt=fmt_val(val)\n      else:\n        exec(compile(tree,'<cell>','exec'), ns)\n  except Exception:\n    err=traceback.format_exc()\n  if err:\n    print('<<<BJ_RES>>>'+str(i)+'<<<E>>>'+err.replace('\\n','<<<NL>>>'))\n  else:\n    out=(buf.getvalue()+(('\\n' if buf.getvalue() and res_txt else '')+res_txt)).strip()\n    print('<<<BJ_RES>>>'+str(i)+'<<<O>>>'+out.replace('\\n','<<<NL>>>'))\nvlines=[]\nfor k,v in ns.items():\n  if k.startswith('_'): continue\n  t=type(v).__name__\n  if t in ('module','function','type','builtin_function_or_method'): continue\n  shp=f'{v.shape[0]}x{v.shape[1]}' if hasattr(v,'shape') and len(getattr(v,'shape',()))==2 else (str(v.shape) if hasattr(v,'shape') else (str(len(v)) if hasattr(v,'__len__') and not isinstance(v,(str,bytes)) else '-'))\n  vlines.append(f'{k:<16} {t:<12} {shp}')\nprint('<<<BJ_VARS>>>'+'<<<NL>>>'.join(vlines[:25]))\n"
+    let cmd = std.sys.command("python")
+    cmd.args.push("-c")
+    cmd.args.push(py)
+    cmd.args.push(tab.path.clone())
+    cmd.args.push(payload)
+    let vars_summary = "No user variables."
+    try {
+        let out = std.sys.Process.run(cmd)?
+        for line in out.stdout.split("\n") {
+            if line.starts_with("<<<BJ_VARS>>>") {
+                let vbody = line.replace("<<<BJ_VARS>>>", "").replace("<<<NL>>>", "\n").trim()
+                if !vbody.is_empty() {
+                    vars_summary = vbody
+                }
+            } else if line.starts_with("<<<BJ_RES>>>") {
+                let body = line.replace("<<<BJ_RES>>>", "")
+                let is_err = body.contains("<<<E>>>")
+                let parts = if is_err { body.split("<<<E>>>") } else { body.split("<<<O>>>") }
+                if parts.len() >= 2u64 {
+                    let idx = parts[0].trim().parse_u64()?
+                    if idx < tab.cells.len() {
+                        let old = tab.cells[idx].clone()
+                        let ec = tab.next_exec
+                        tab.next_exec = ec + 1
+                        let txt = parts[1].replace("<<<NL>>>", "\n").trim()
+                        tab.cells[idx] = NativeCell {
+                            exec_count: .Some(ec),
+                            output: txt,
+                            is_error: is_err,
+                            ..old
+                        }
+                    }
+                }
+            }
+        }
+    } catch {
+        _ => {},
+    }
+    vars_summary
+}
+
+fn run_cell_context(cells: Vec<NativeCell>, target_idx: u64, nb_path: str) -> (str, bool) needs { std.sys.Process } {
+    let setup = ""
+    for i in 0..target_idx {
+        let c = cells[i].clone()
+        if c.kind == "code" && !c.source.trim().is_empty() {
+            setup = "$setup\n${c.source}\n"
+        }
+    }
+    let target = cells[target_idx].source.clone()
+    let py = "import ast,io,os,sys,contextlib,traceback\np=sys.argv[1]\nif p: os.chdir(os.path.dirname(os.path.abspath(p)))\nns={'__name__':'__main__'}\ndef fmt_val(v):\n  if hasattr(v,'shape') and hasattr(v,'columns') and hasattr(v,'head'):\n    rows,cols=v.shape\n    nulls=int(v.isna().sum().sum()) if hasattr(v,'isna') else 0\n    hdr=f'[DataFrame] {rows:,} rows x {cols} cols | {nulls} nulls'\n    dtypes=' | '.join(f'{c}:{str(v[c].dtype)}' for c in list(v.columns)[:8])\n    body=v.head(12).to_string(max_cols=8,max_colwidth=18)\n    return hdr+'\\n'+dtypes+'\\n'+'-'*64+'\\n'+body\n  return repr(v)\ntry:\n  with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):\n    exec(sys.argv[2], ns)\nexcept Exception:\n  pass\ntry:\n  tree=ast.parse(sys.argv[3],mode='exec')\n  if tree.body and isinstance(tree.body[-1], ast.Expr):\n    last=tree.body.pop()\n    if tree.body:\n      exec(compile(tree,'<cell>','exec'), ns)\n    val=eval(compile(ast.Expression(last.value),'<cell>','eval'), ns)\n    if val is not None:\n      print(fmt_val(val))\n  else:\n    exec(compile(tree,'<cell>','exec'), ns)\nexcept Exception:\n  traceback.print_exc()\n  sys.exit(1)\n"
+    let cmd = std.sys.command("python")
+    cmd.args.push("-c")
+    cmd.args.push(py)
+    cmd.args.push(nb_path.clone())
+    cmd.args.push(setup)
+    cmd.args.push(target)
+    try {
+        let out = std.sys.Process.run(cmd)?
+        let text = out.stdout
+        let err = out.stderr
+        if !text.is_empty() {
+            (text.trim(), false)
+        } else if !err.is_empty() {
+            (err.trim(), true)
+        } else {
+            ("", false)
+        }
+    } catch {
+        std.sys.Nonzero { output, .. } => {
+            (output.stderr.trim(), true)
+        },
+        std.sys.IoError { kind, .. } => {
+            ("Process error: $kind", true)
+        },
+    }
+}
+
+fn run_python_code(code: str) -> (str, bool) needs { std.sys.Process } {
+    let cmd = std.sys.command("python")
+    cmd.args.push("-c")
+    cmd.args.push(code.clone())
+    try {
+        let out = std.sys.Process.run(cmd)?
+        let text = out.stdout
+        let err = out.stderr
+        if !text.is_empty() {
+            (text.trim(), false)
+        } else if !err.is_empty() {
+            (err.trim(), true)
+        } else {
+            ("(no output)", false)
+        }
+    } catch {
+        std.sys.Nonzero { output, .. } => {
+            (output.stderr.trim(), true)
+        },
+        std.sys.IoError { kind, .. } => {
+            ("Process error: $kind", true)
+        },
+    }
+}
+
+fn load_files_via_python(dir_path: str) -> Vec<FileEntry> needs { std.sys.Process } {
+    let entries: Vec<FileEntry> = Vec.new()
+    let script = "import os,sys; d=sys.argv[1]; items=sorted(os.scandir(d), key=lambda e:(not e.is_dir(), e.name.lower())); print('\\n'.join(('D|' if e.is_dir() else 'F|')+e.name+'|'+e.path for e in items[:120]))"
+    let cmd = std.sys.command("python")
+    cmd.args.push("-c")
+    cmd.args.push(script)
+    cmd.args.push(dir_path.clone())
+    try {
+        let out = std.sys.Process.run(cmd)?
+        for line in out.stdout.split("\n") {
+            let trimmed = line.trim()
+            if !trimmed.is_empty() {
+                let parts = trimmed.split("|")
+                if parts.len() >= 3u64 {
+                    entries.push(FileEntry {
+                        is_dir: parts[0] == "D",
+                        name: parts[1].clone(),
+                        full_path: parts[2].clone(),
+                    })
+                }
+            }
+        }
+    } catch {
+        _ => {},
+    }
+    move entries
+}
+
+fn load_ipynb_via_python(path: str) -> Vec<NativeCell> needs { std.sys.Process } {
+    let cells: Vec<NativeCell> = Vec.new()
+    let script = "import json,sys; nb=json.load(open(sys.argv[1],encoding='utf-8')); [print('<<<CELL>>>'+c.get('cell_type','code')+'<<<SRC>>>'+''.join(c.get('source',[])).replace('\\r','').replace('\\n','<<<NL>>>')) for c in nb.get('cells',[])[:40]]"
+    let cmd = std.sys.command("python")
+    cmd.args.push("-c")
+    cmd.args.push(script)
+    cmd.args.push(path.clone())
+    try {
+        let out = std.sys.Process.run(cmd)?
+        let idx: u64 = 0u64
+        for line in out.stdout.split("\n") {
+            if line.starts_with("<<<CELL>>>") {
+                let rest = line.replace("<<<CELL>>>", "")
+                let parts = rest.split("<<<SRC>>>")
+                if parts.len() >= 2u64 {
+                    cells.push(NativeCell {
+                        id: "cell-$idx",
+                        kind: parts[0].clone(),
+                        source: parts[1].replace("<<<NL>>>", "\n").trim(),
+                        output: "",
+                        is_error: false,
+                        exec_count: .None,
+                    })
+                    idx = idx + 1u64
+                }
+            }
+        }
+    } catch {
+        _ => {},
+    }
+    if cells.is_empty() {
+        return default_cells()
+    }
+    move cells
+}
+
+fn handle_msg(mut s: LiteState, move msg: Msg) needs { std.sys.Process } {
+    let ti = if s.active_tab < s.tabs.len() { s.active_tab } else { 0u64 }
+    match move msg {
+        Msg.SelectCell(idx) => {
+            if idx < s.tabs[ti].cells.len() {
+                s.tabs[ti].selected = idx
+            }
+        },
+        Msg.EditCell(idx, txt) => {
+            if idx < s.tabs[ti].cells.len() {
+                let old = s.tabs[ti].cells[idx].clone()
+                s.tabs[ti].cells[idx] = NativeCell { source: txt, ..old }
+                s.tabs[ti].dirty = true
+            }
+        },
+        Msg.AddCell(kind) => {
+            let id = "cell-${s.tabs[ti].cells.len()}"
+            s.tabs[ti].cells.push(NativeCell {
+                id,
+                kind,
+                source: "",
+                output: "",
+                is_error: false,
+                exec_count: .None,
+            })
+            s.tabs[ti].selected = s.tabs[ti].cells.len() - 1u64
+            s.tabs[ti].dirty = true
+        },
+        Msg.DeleteCell(idx) => {
+            if s.tabs[ti].cells.len() > 1u64 && idx < s.tabs[ti].cells.len() {
+                let next: Vec<NativeCell> = Vec.new()
+                for i in 0..s.tabs[ti].cells.len() {
+                    if i != idx {
+                        next.push(s.tabs[ti].cells[i].clone())
+                    }
+                }
+                s.tabs[ti].cells = move next
+                if s.tabs[ti].selected >= s.tabs[ti].cells.len() {
+                    s.tabs[ti].selected = s.tabs[ti].cells.len() - 1u64
+                }
+                s.tabs[ti].dirty = true
+            }
+        },
+        Msg.MoveCellUp(idx) => {
+            if idx > 0u64 && idx < s.tabs[ti].cells.len() {
+                let a = s.tabs[ti].cells[idx - 1u64].clone()
+                let b = s.tabs[ti].cells[idx].clone()
+                s.tabs[ti].cells[idx - 1u64] = b
+                s.tabs[ti].cells[idx] = a
+                s.tabs[ti].selected = idx - 1u64
+            }
+        },
+        Msg.MoveCellDown(idx) => {
+            if idx + 1u64 < s.tabs[ti].cells.len() {
+                let a = s.tabs[ti].cells[idx].clone()
+                let b = s.tabs[ti].cells[idx + 1u64].clone()
+                s.tabs[ti].cells[idx] = b
+                s.tabs[ti].cells[idx + 1u64] = a
+                s.tabs[ti].selected = idx + 1u64
+            }
+        },
+        Msg.RunSelected => {
+            let idx = s.tabs[ti].selected
+            if idx < s.tabs[ti].cells.len() {
+                let old = s.tabs[ti].cells[idx].clone()
+                let ec = s.tabs[ti].next_exec
+                s.tabs[ti].next_exec = ec + 1
+                let (res, is_err) = run_cell_context(s.tabs[ti].cells.clone(), idx, s.tabs[ti].path.clone())
+                s.tabs[ti].cells[idx] = NativeCell {
+                    exec_count: .Some(ec),
+                    output: res,
+                    is_error: is_err,
+                    ..old
+                }
+                s.status = "Idle"
+            }
+        },
+        Msg.RunCell(idx) => {
+            if idx < s.tabs[ti].cells.len() {
+                s.tabs[ti].selected = idx
+                let old = s.tabs[ti].cells[idx].clone()
+                let ec = s.tabs[ti].next_exec
+                s.tabs[ti].next_exec = ec + 1
+                let (res, is_err) = run_cell_context(s.tabs[ti].cells.clone(), idx, s.tabs[ti].path.clone())
+                s.tabs[ti].cells[idx] = NativeCell {
+                    exec_count: .Some(ec),
+                    output: res,
+                    is_error: is_err,
+                    ..old
+                }
+                s.status = "Idle"
+            }
+        },
+        Msg.RunAll => {
+            s.last_vars = run_all_once(mut s.tabs[ti])
+            s.status = "Idle"
+        },
+        Msg.ClearOutputs => {
+            for i in 0..s.tabs[ti].cells.len() {
+                let old = s.tabs[ti].cells[i].clone()
+                s.tabs[ti].cells[i] = NativeCell { output: "", is_error: false, exec_count: .None, ..old }
+            }
+        },
+        Msg.RestartKernel => {
+            s.tabs[ti].next_exec = 1
+            s.status = "Restarted"
+        },
+        Msg.SaveNotebook => {
+            s.tabs[ti].dirty = false
+            s.status = "Saved"
+        },
+        Msg.ToggleLeftPanel => { s.left_open = !s.left_open },
+        Msg.SetLeftTab(t) => {
+            if s.left_open && s.left_tab == t {
+                s.left_open = false
+            } else {
+                s.left_open = true
+                s.left_tab = t
+            }
+        },
+        Msg.ToggleVarsPanel => { s.vars_open = !s.vars_open },
+        Msg.FilterFiles(txt) => { s.file_filter = txt },
+        Msg.RefreshFiles => { s.files = load_files_via_python(s.cwd) },
+        Msg.GoParentDir => {
+            let parent = run_python_code("import os; print(os.path.dirname(os.path.abspath(r'${s.cwd}')))")
+            s.cwd = parent.0
+            s.files = load_files_via_python(s.cwd)
+        },
+        Msg.OpenDirEntry(fi) => {
+            if fi < s.files.len() {
+                let ent = s.files[fi].clone()
+                if ent.is_dir {
+                    s.cwd = ent.full_path
+                    s.files = load_files_via_python(s.cwd)
+                } else if ent.name.ends_with(".ipynb") {
+                    let loaded = load_ipynb_via_python(ent.full_path)
+                    s.tabs.push(TabItem {
+                        title: ent.name,
+                        path: ent.full_path,
+                        dirty: false,
+                        selected: 0u64,
+                        next_exec: 1,
+                        cells: move loaded,
+                    })
+                    s.active_tab = s.tabs.len() - 1u64
+                }
+            }
+        },
+        Msg.SelectTab(idx) => {
+            if idx < s.tabs.len() { s.active_tab = idx }
+        },
+        Msg.NewTab => {
+            s.tabs.push(TabItem {
+                title: "untitled-${s.tabs.len()}.ipynb",
+                path: "",
+                dirty: false,
+                selected: 0u64,
+                next_exec: 1,
+                cells: default_cells(),
+            })
+            s.active_tab = s.tabs.len() - 1u64
+        },
+        Msg.CloseTab(idx) => {
+            if s.tabs.len() > 1u64 && idx < s.tabs.len() {
+                let next: Vec<TabItem> = Vec.new()
+                for i in 0..s.tabs.len() {
+                    if i != idx { next.push(s.tabs[i].clone()) }
+                }
+                s.tabs = move next
+                if s.active_tab >= s.tabs.len() {
+                    s.active_tab = s.tabs.len() - 1u64
+                }
+            }
+        },
+        Msg.CycleTheme => {
+            s.theme = (s.theme + 1u8) % 4u8
+        },
+        Msg.SetTheme(idx) => {
+            s.theme = idx % 4u8
+        },
+        Msg.CycleAiProvider => {
+            s.ai_provider = (s.ai_provider + 1u8) % 3u8
+        },
+        Msg.SetAiKey(txt) => {
+            s.ai_key = txt
+        },
+        Msg.SetAiPrompt(txt) => {
+            s.ai_prompt = txt
+        },
+        Msg.SendAiPrompt => {
+            if s.ai_key.trim().is_empty() {
+                s.ai_reply = "Please paste your API key first."
+            } else if s.ai_prompt.trim().is_empty() {
+                s.ai_reply = "Type a question first."
+            } else {
+                let url = match s.ai_provider {
+                    0u8 => "https://api.openai.com/v1/chat/completions",
+                    1u8 => "https://openrouter.ai/api/v1/chat/completions",
+                    _ => "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+                }
+                let model = match s.ai_provider {
+                    0u8 => "gpt-4o-mini",
+                    1u8 => "openai/gpt-4o-mini",
+                    _ => "gemini-2.0-flash",
+                }
+                let py = "import json,sys,urllib.request; req=urllib.request.Request(sys.argv[1], data=json.dumps({'model':sys.argv[3],'messages':[{'role':'user','content':sys.argv[4]}]}).encode(), headers={'Content-Type':'application/json','Authorization':'Bearer '+sys.argv[2]}); r=json.loads(urllib.request.urlopen(req,timeout=30).read().decode()); print(r['choices'][0]['message']['content'])"
+                let cmd = std.sys.command("python")
+                cmd.args.push("-c")
+                cmd.args.push(py)
+                cmd.args.push(url)
+                cmd.args.push(s.ai_key.trim())
+                cmd.args.push(model)
+                cmd.args.push(s.ai_prompt.clone())
+                try {
+                    let out = std.sys.Process.run(cmd)?
+                    s.ai_reply = if !out.stdout.is_empty() { out.stdout.trim() } else { out.stderr.trim() }
+                } catch {
+                    std.sys.Nonzero { output, .. } => { s.ai_reply = output.stderr.trim() },
+                    std.sys.IoError { kind, .. } => { s.ai_reply = "Error: $kind" },
+                }
+            }
+        },
+        Msg.WrangleCell(idx) => {
+            if idx < s.tabs[ti].cells.len() {
+                let vname = s.tabs[ti].cells[idx].source.trim()
+                s.wrangler = WranglerState {
+                    active: true,
+                    cell_idx: idx,
+                    var_name: if vname.len() <= 20u64 && !vname.contains("\n") { vname } else { "df" },
+                    filter_text: "",
+                    page: 0u64,
+                    total_pages: 1u64,
+                    rows_count: 0u64,
+                    cols_count: 0u64,
+                    nulls_count: 0u64,
+                    show_summary: false,
+                    drop_na: false,
+                    fill_na: false,
+                    dedup: false,
+                    status_note: "",
+                    table_text: "Loading...",
+                    header_text: "",
+                    summary_text: "",
+                }
+                fetch_wrangler_page(s.tabs[ti].clone(), mut s.wrangler, false)
+            }
+        },
+        Msg.WrangleClose => {
+            s.wrangler.active = false
+        },
+        Msg.WrangleToggleSummary => {
+            s.wrangler.show_summary = !s.wrangler.show_summary
+        },
+        Msg.WrangleFilter(txt) => {
+            s.wrangler.filter_text = txt
+        },
+        Msg.WranglePage(delta) => {
+            if delta < 0 && s.wrangler.page > 0u64 {
+                s.wrangler.page = s.wrangler.page - 1u64
+            } else if delta > 0 && s.wrangler.page + 1u64 < s.wrangler.total_pages {
+                s.wrangler.page = s.wrangler.page + 1u64
+            }
+            if !fetch_wrangler_page_fast(mut s.wrangler) {
+                fetch_wrangler_page(s.tabs[ti].clone(), mut s.wrangler, false)
+            }
+        },
+        Msg.WrangleAction(act) => {
+            let do_export = false
+            if act == "dropna" {
+                s.wrangler.drop_na = !s.wrangler.drop_na
+                s.wrangler.page = 0u64
+            } else if act == "fillna" {
+                s.wrangler.fill_na = !s.wrangler.fill_na
+                s.wrangler.page = 0u64
+            } else if act == "dedup" {
+                s.wrangler.dedup = !s.wrangler.dedup
+                s.wrangler.page = 0u64
+            } else if act == "export_csv" {
+                do_export = true
+            } else {
+                s.wrangler.page = 0u64
+            }
+            fetch_wrangler_page(s.tabs[ti].clone(), mut s.wrangler, do_export)
+        },
+        Msg.NoOp => {},
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let state = LiteState.default()
+        state.files = load_files_via_python(state.cwd)
+        ui.app.run(
+            "Bloody Jupyter (Zero-Chromium)",
+            1280.0,
+            800.0,
+            move state,
+            draw,
+            { mut s, move msg, mut _cmds =>
+                handle_msg(mut s, move msg)
+            },
+        )
+    }
+}

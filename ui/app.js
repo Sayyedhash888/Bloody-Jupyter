@@ -19,7 +19,15 @@
     ink: "#F4F4F5",
     accent: "#3B82F6"
   };
-  const DEFAULT_SETTINGS = { theme: "light", fontSize: "13", lineNumbers: true, tabWidth: 4, custom: { ...DEFAULT_CUSTOM } };
+  const DEFAULT_SETTINGS = {
+    theme: "light",
+    fontSize: "13",
+    lineNumbers: true,
+    tabWidth: 4,
+    autoSave: true,
+    custom: { ...DEFAULT_CUSTOM },
+    ai: { provider: "openai", model: "gpt-4o-mini", baseUrl: "", apiKey: "" }
+  };
 
   function loadSettings() {
     try {
@@ -65,8 +73,15 @@
     leftOpen: true,
     rightOpen: false,
     files: [],
+    fileQuery: "",
     currentSubpath: "",
     vars: [],
+    undoStack: [],
+    cellClipboard: null,
+    findOpen: false,
+    findHits: [],
+    findIdx: 0,
+    aiLog: [],
     tabs: [makeNotebookTab("untitled.ipynb")],
     activeTab: 0,
     openMenu: null,
@@ -109,6 +124,24 @@
     colSurface: document.getElementById("bj-col-surface"),
     colInk: document.getElementById("bj-col-ink"),
     colAccent: document.getElementById("bj-col-accent"),
+    setAutoSave: document.getElementById("bj-set-autosave"),
+    setAiProvider: document.getElementById("bj-set-ai-provider"),
+    setAiModel: document.getElementById("bj-set-ai-model"),
+    setAiUrl: document.getElementById("bj-set-ai-url"),
+    setAiUrlRow: document.getElementById("bj-ai-url-row"),
+    setAiKeyRow: document.getElementById("bj-ai-key-row"),
+    setAiKey: document.getElementById("bj-set-ai-key"),
+    aiFetchBtn: document.getElementById("bj-ai-fetch-models"),
+    aiModelStatus: document.getElementById("bj-ai-model-status"),
+    findBar: document.getElementById("bj-find-bar"),
+    findInput: document.getElementById("bj-find-input"),
+    replaceInput: document.getElementById("bj-replace-input"),
+    findCount: document.getElementById("bj-find-count"),
+    kernelMenu: document.getElementById("bj-kernel-menu"),
+    lightbox: document.getElementById("bj-lightbox"),
+    lbImg: document.getElementById("bj-lb-img"),
+    lbSave: document.getElementById("bj-lb-save"),
+    completeMenu: document.getElementById("bj-complete-menu"),
     paletteBackdrop: document.getElementById("bj-palette-backdrop"),
     paletteInput: document.getElementById("bj-palette-input"),
     paletteList: document.getElementById("bj-palette-list")
@@ -220,6 +253,20 @@
     els.colSurface.value = c.surface;
     els.colInk.value = c.ink;
     els.colAccent.value = c.accent;
+    const ai = { provider: "openai", model: "gpt-4o-mini", baseUrl: "", apiKey: "", ...(state.settings.ai || {}) };
+    state.settings.ai = ai;
+    if (els.setAutoSave) els.setAutoSave.checked = state.settings.autoSave !== false;
+    if (els.setAiProvider) els.setAiProvider.value = ai.provider;
+    if (els.setAiUrlRow) els.setAiUrlRow.hidden = ai.provider !== "custom";
+    if (els.setAiKeyRow) els.setAiKeyRow.hidden = ai.provider === "ollama";
+    if (els.setAiUrl) els.setAiUrl.value = ai.baseUrl;
+    if (els.setAiKey) els.setAiKey.value = ai.apiKey;
+    if (els.setAiModel && ai.model && !els.setAiModel.options.length) {
+      const o = document.createElement("option");
+      o.value = ai.model; o.textContent = ai.model;
+      els.setAiModel.appendChild(o);
+    }
+    if (els.setAiModel && ai.model) els.setAiModel.value = ai.model;
     saveSettings(state.settings);
   }
 
@@ -229,7 +276,7 @@
     els.kernelDot.className = `bj-dot ${kState}`;
     els.statusDot.className = `bj-dot-sm ${kState}`;
     const label = text || (kState === "busy" ? "Busy" : kState === "dead" ? "Error" : "Idle");
-    els.kernelBadge.textContent = `Python 3 (ipykernel) · ${label}`;
+    els.kernelBadge.textContent = `Python 3 · ${label}`;
     els.statusMsg.textContent = `Python 3 | ${label}`;
   }
 
@@ -348,13 +395,90 @@
         x.textContent = "×";
         x.addEventListener("click", (ev) => {
           ev.stopPropagation();
+          if (tab.dirty && !window.confirm(`Close "${tab.title}" without saving?`)) return;
           state.tabs.splice(idx, 1);
           if (state.activeTab >= state.tabs.length) state.activeTab = state.tabs.length - 1;
+          rpc("clear_cache", {});
           render();
         });
         el.appendChild(x);
       }
       els.tabList.appendChild(el);
+    });
+  }
+
+  function fileIconSvg(f) {
+    if (f.is_dir || f.kind === "dir") return '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2 3.5h4.5l1.3 1.5H14v8H2z"/></svg>';
+    const ext = (f.ext || "").toLowerCase();
+    if (ext === ".ipynb") return '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="3" y="2" width="10" height="12" rx="1.2"/><path d="M5.5 6h5M5.5 9h3.5"/></svg>';
+    if (ext === ".csv" || ext === ".parquet") return '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="2.5" y="3" width="11" height="10" rx="1"/><path d="M2.5 6.5h11M6.5 6.5V13"/></svg>';
+    if (ext === ".sql") return '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4"><ellipse cx="8" cy="4.2" rx="4.5" ry="1.6"/><path d="M3.5 4.2v7.6c0 .9 2 1.6 4.5 1.6s4.5-.7 4.5-1.6V4.2"/></svg>';
+    return '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M4 2.5h5.5L12.5 5.5v8h-8.5z"/></svg>';
+  }
+
+  function renderFileEntries(listEl) {
+    listEl.innerHTML = "";
+    if (state.currentSubpath) {
+      const up = document.createElement("button");
+      up.type = "button";
+      up.className = "bj-file-row";
+      up.innerHTML = '<span class="bj-file-ico">↩</span><span class="bj-file-name">..</span>';
+      up.addEventListener("click", () => {
+        const parts = state.currentSubpath.split("/").filter(Boolean);
+        parts.pop();
+        state.fileQuery = "";
+        refreshFiles(parts.join("/"), false);
+      });
+      listEl.appendChild(up);
+    }
+    const q = (state.fileQuery || "").trim().toLowerCase();
+    const visible = state.files.filter((f) => !q || f.name.toLowerCase().includes(q));
+    if (!visible.length) {
+      const p = document.createElement("p");
+      p.className = "bj-side-empty";
+      p.textContent = q ? "No matching files." : "No files in this folder.";
+      listEl.appendChild(p);
+      return;
+    }
+    visible.forEach((f) => {
+      const isDir = Boolean(f.is_dir || f.kind === "dir");
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "bj-file-row";
+      btn.innerHTML = `<span class="bj-file-ico">${fileIconSvg(f)}</span><span class="bj-file-name">${escapeHtml(isDir ? f.name + "/" : f.name)}</span>`;
+      btn.title = f.name;
+      btn.addEventListener("click", async () => {
+        if (isDir) {
+          state.fileQuery = "";
+          refreshFiles(f.rel || (state.currentSubpath ? `${state.currentSubpath}/${f.name}` : f.name), false);
+        } else {
+          const resp = await rpc("open_file", { path: f.path });
+          const nb = makeNotebookTab(f.name, f.ext === ".sql" ? "sql" : "code");
+          nb.path = f.path;
+          if (resp && resp.ok && resp.result) {
+            if (resp.result.kind === "notebook" && Array.isArray(resp.result.cells)) {
+              nb.cells = resp.result.cells.map((c) => ({
+                id: c.id || `cell-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+                cell_type: c.cell_type || "code",
+                source: typeof c.source === "string" ? c.source : Array.isArray(c.source) ? c.source.join("") : "",
+                execution_count: c.execution_count ?? null,
+                duration_ms: null,
+                editing: c.cell_type !== "markdown",
+                outputs: Array.isArray(c.outputs) ? c.outputs : [],
+                metadata: c.metadata || {}
+              }));
+              nb.metadata = resp.result.metadata || {};
+              nb.selected = 0;
+            } else if (typeof resp.result.content === "string") {
+              nb.cells[0].source = resp.result.content;
+            }
+          }
+          state.tabs.push(nb);
+          state.activeTab = state.tabs.length - 1;
+          render();
+        }
+      });
+      listEl.appendChild(btn);
     });
   }
 
@@ -368,63 +492,18 @@
     els.sideContent.innerHTML = "";
     if (state.leftTab === "files") {
       els.sideTitle.textContent = state.currentSubpath ? state.currentSubpath.toUpperCase() : "FILES";
-      if (state.currentSubpath) {
-        const up = document.createElement("button");
-        up.type = "button";
-        up.className = "bj-file-row";
-        up.textContent = "..";
-        up.addEventListener("click", () => {
-          const parts = state.currentSubpath.split("/").filter(Boolean);
-          parts.pop();
-          refreshFiles(parts.join("/"), false);
-        });
-        els.sideContent.appendChild(up);
-      }
-      if (!state.files.length) {
-        const p = document.createElement("p");
-        p.className = "bj-side-empty";
-        p.textContent = "No files in this folder.";
-        els.sideContent.appendChild(p);
-        return;
-      }
-      state.files.forEach((f) => {
-        const isDir = Boolean(f.is_dir || f.kind === "dir");
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "bj-file-row";
-        btn.textContent = isDir ? `${f.name}/` : f.name;
-        btn.addEventListener("click", async () => {
-          if (isDir) {
-            refreshFiles(f.rel || (state.currentSubpath ? `${state.currentSubpath}/${f.name}` : f.name), false);
-          } else {
-            const resp = await rpc("open_file", { path: f.path });
-            const nb = makeNotebookTab(f.name, f.ext === ".sql" ? "sql" : "code");
-            nb.path = f.path;
-            if (resp && resp.ok && resp.result) {
-              if (resp.result.kind === "notebook" && Array.isArray(resp.result.cells)) {
-                nb.cells = resp.result.cells.map((c) => ({
-                  id: c.id || `cell-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
-                  cell_type: c.cell_type || "code",
-                  source: typeof c.source === "string" ? c.source : Array.isArray(c.source) ? c.source.join("") : "",
-                  execution_count: c.execution_count ?? null,
-                  duration_ms: null,
-                  editing: c.cell_type !== "markdown",
-                  outputs: Array.isArray(c.outputs) ? c.outputs : [],
-                  metadata: c.metadata || {}
-                }));
-                nb.metadata = resp.result.metadata || {};
-                nb.selected = 0;
-              } else if (typeof resp.result.content === "string") {
-                nb.cells[0].source = resp.result.content;
-              }
-            }
-            state.tabs.push(nb);
-            state.activeTab = state.tabs.length - 1;
-            render();
-          }
-        });
-        els.sideContent.appendChild(btn);
+      const searchIn = document.createElement("input");
+      searchIn.type = "text";
+      searchIn.className = "bj-side-search";
+      searchIn.placeholder = "Filter files...";
+      searchIn.value = state.fileQuery || "";
+      const listEl = document.createElement("div");
+      searchIn.addEventListener("input", () => {
+        state.fileQuery = searchIn.value;
+        renderFileEntries(listEl);
       });
+      els.sideContent.append(searchIn, listEl);
+      renderFileEntries(listEl);
     } else if (state.leftTab === "kernels") {
       els.sideTitle.textContent = "KERNELS";
       const card = document.createElement("div");
@@ -441,6 +520,66 @@
       actions.append(rBtn, sBtn);
       card.appendChild(actions);
       els.sideContent.appendChild(card);
+    } else if (state.leftTab === "ai") {
+      els.sideTitle.textContent = "AI (BYOK)";
+      const wrap = document.createElement("div");
+      wrap.className = "bj-ai-wrap";
+      const log = document.createElement("div");
+      log.className = "bj-ai-log";
+      if (!state.aiLog.length) {
+        log.innerHTML = '<p class="bj-side-empty">Ask anything about your notebook or active cell. Configure your API key in Settings → AI (BYOK).</p>';
+      } else {
+        state.aiLog.forEach((m) => {
+          const d = document.createElement("div");
+          d.className = "bj-ai-msg " + m.role;
+          d.textContent = m.text;
+          if (m.role === "assistant") {
+            const match = /```(?:python)?\n([\s\S]*?)```/.exec(m.text);
+            if (match) {
+              const ins = document.createElement("button");
+              ins.type = "button"; ins.className = "bj-pill-btn"; ins.style.marginTop = "6px"; ins.textContent = "Insert Code Cell";
+              ins.addEventListener("click", () => {
+                const t = currentTab();
+                if (t && t.kind === "notebook") {
+                  t.cells.splice(t.selected + 1, 0, makeCell("code", match[1].trim()));
+                  t.selected++; t.dirty = true; render();
+                }
+              });
+              d.appendChild(document.createElement("br"));
+              d.appendChild(ins);
+            }
+          }
+          log.appendChild(d);
+        });
+      }
+      const promptIn = document.createElement("textarea");
+      promptIn.className = "bj-ai-input";
+      promptIn.placeholder = "Ask AI to write or explain code...";
+      const row = document.createElement("div");
+      row.className = "bj-ai-row";
+      const ctxLbl = document.createElement("label");
+      const ctxChk = document.createElement("input");
+      ctxChk.type = "checkbox"; ctxChk.checked = true;
+      ctxLbl.append(ctxChk, " Include active cell");
+      const sendBtn = document.createElement("button");
+      sendBtn.type = "button"; sendBtn.className = "bj-tb-btn primary"; sendBtn.textContent = "Send";
+      sendBtn.addEventListener("click", async () => {
+        const prompt = promptIn.value.trim();
+        if (!prompt) return;
+        const t = currentTab();
+        const ctx = (ctxChk.checked && t && t.kind === "notebook" && t.cells[t.selected]) ? t.cells[t.selected].source : "";
+        state.aiLog.push({ role: "user", text: prompt });
+        promptIn.value = "";
+        renderLeftSidebar();
+        const ai = state.settings.ai || {};
+        const resp = await rpc("ai_chat", { provider: ai.provider, model: ai.model, api_key: ai.apiKey, base_url: ai.baseUrl, prompt, context: ctx });
+        const reply = (resp && resp.ok && resp.result && resp.result.reply) || (resp && resp.result && resp.result.error) || (resp && resp.error) || "No response.";
+        state.aiLog.push({ role: "assistant", text: reply });
+        renderLeftSidebar();
+      });
+      row.append(ctxLbl, sendBtn);
+      wrap.append(log, promptIn, row);
+      els.sideContent.appendChild(wrap);
     } else {
       els.sideTitle.textContent = "OUTLINE";
       const tab = currentTab();
@@ -508,9 +647,11 @@
     const sortCol = opts.sortCol || "";
     const sortAsc = opts.sortAsc !== false;
 
-    const resp = await rpc("wrangler_page", { var_name: guessVar, page, page_size: pageSize, search, sort_col: sortCol, sort_asc: sortAsc });
+    const filterCol = opts.filterCol || "";
+    const includeSummary = Boolean(opts.includeSummary);
+    const resp = await rpc("wrangler_page", { var_name: guessVar, page, page_size: pageSize, search, filter_col: filterCol, sort_col: sortCol, sort_asc: sortAsc, include_summary: includeSummary });
     if (resp && resp.ok && resp.result && !resp.result.error && Array.isArray(resp.result.columns)) {
-      cell.wrangler = { ...resp.result, search, sort_col: sortCol, sort_asc: sortAsc };
+      cell.wrangler = { ...resp.result, search, filter_col: filterCol, sort_col: sortCol, sort_asc: sortAsc, include_summary: includeSummary };
       render();
     } else {
       const msg = (resp && resp.result && resp.result.error) || (resp && resp.error) || "No DataFrame available to inspect.";
@@ -535,6 +676,18 @@
     left.className = "bj-dw-group";
     left.innerHTML = `<span class="bj-dw-title">${escapeHtml(dw.var_name || "df")}</span><span class="bj-dw-meta">${total.toLocaleString()} × ${cols.length}</span>`;
 
+    const colSel = document.createElement("select");
+    colSel.className = "bj-dw-select";
+    const allOpt = document.createElement("option");
+    allOpt.value = ""; allOpt.textContent = "All cols";
+    colSel.appendChild(allOpt);
+    cols.forEach((c) => {
+      const o = document.createElement("option");
+      o.value = c.name; o.textContent = c.name;
+      if (dw.filter_col === c.name) o.selected = true;
+      colSel.appendChild(o);
+    });
+
     const searchIn = document.createElement("input");
     searchIn.type = "text";
     searchIn.className = "bj-dw-input";
@@ -542,7 +695,7 @@
     searchIn.value = dw.search || "";
     searchIn.addEventListener("keydown", (ev) => {
       if (ev.key === "Enter") {
-        openInlineWrangler(cellIdx, dw.var_name, { page: 0, pageSize, search: searchIn.value, sortCol: dw.sort_col, sortAsc: dw.sort_asc });
+        openInlineWrangler(cellIdx, dw.var_name, { page: 0, pageSize, search: searchIn.value, filterCol: colSel.value, sortCol: dw.sort_col, sortAsc: dw.sort_asc });
       }
     });
 
@@ -562,9 +715,19 @@
       render();
     };
     right.append(
+      colSel,
       searchIn,
-      mkBtn("Drop NA", () => insertCode(`${dw.var_name} = ${dw.var_name}.dropna()`)),
-      mkBtn("Dedup", () => insertCode(`${dw.var_name} = ${dw.var_name}.drop_duplicates()`)),
+      mkBtn("Drop NA", () => insertCode(colSel.value ? `${dw.var_name} = ${dw.var_name}.dropna(subset=[${JSON.stringify(colSel.value)}])` : `${dw.var_name} = ${dw.var_name}.dropna()`)),
+      mkBtn("Fill NA", () => {
+        const c = colSel.value;
+        insertCode(c ? `${dw.var_name}[${JSON.stringify(c)}] = ${dw.var_name}[${JSON.stringify(c)}].fillna(${dw.var_name}[${JSON.stringify(c)}].median())` : `${dw.var_name} = ${dw.var_name}.fillna(${dw.var_name}.median(numeric_only=True))`);
+      }),
+      mkBtn("Dedup", () => insertCode(colSel.value ? `${dw.var_name} = ${dw.var_name}.drop_duplicates(subset=[${JSON.stringify(colSel.value)}])` : `${dw.var_name} = ${dw.var_name}.drop_duplicates()`)),
+      mkBtn(dw.include_summary ? "Hide Stats" : "Summary", () => openInlineWrangler(cellIdx, dw.var_name, { page, pageSize, search: dw.search, filterCol: dw.filter_col, sortCol: dw.sort_col, sortAsc: dw.sort_asc, includeSummary: !dw.include_summary })),
+      mkBtn("Export CSV", async () => {
+        const r = await rpc("export_csv", { var_name: dw.var_name, search: dw.search, filter_col: dw.filter_col });
+        if (r && r.ok && r.result && r.result.ok) els.statusMsg.textContent = `Exported ${r.result.rows} rows -> ${r.result.path}`;
+      }),
       mkBtn("Close", () => { delete currentTab().cells[cellIdx].wrangler; render(); })
     );
     bar.append(left, right);
@@ -578,7 +741,10 @@
     cols.forEach((c) => {
       const th = document.createElement("th");
       const arrow = dw.sort_col === c.name ? (dw.sort_asc ? " ▲" : " ▼") : "";
-      th.innerHTML = `${escapeHtml(c.name)}${arrow}<span class="bj-dw-col-meta">${escapeHtml(c.dtype)} · ${c.nulls || 0} null</span>${buildSparkSvg(c.profile)}`;
+      const statsHtml = (dw.include_summary && c.stats)
+        ? `<span class="bj-dw-stats">min ${c.stats.min} · μ ${c.stats.mean} · med ${c.stats.median}<br/>std ${c.stats.std} · max ${c.stats.max}</span>`
+        : "";
+      th.innerHTML = `${escapeHtml(c.name)}${arrow}<span class="bj-dw-col-meta">${escapeHtml(c.dtype)} · ${c.nulls || 0} null</span>${statsHtml}${buildSparkSvg(c.profile)}`;
       th.addEventListener("click", () => {
         const nextAsc = dw.sort_col === c.name ? !dw.sort_asc : true;
         openInlineWrangler(cellIdx, dw.var_name, { page: 0, pageSize, search: dw.search, sortCol: c.name, sortAsc: nextAsc });
@@ -624,25 +790,24 @@
       els.varBody.innerHTML = '<p class="bj-side-empty">No active user variables.</p>';
       return;
     }
-    const table = document.createElement("table");
-    table.className = "bj-var-table";
-    table.innerHTML = "<thead><tr><th>Name</th><th>Type</th><th>Shape</th><th>Mem</th><th></th></tr></thead>";
-    const tbody = document.createElement("tbody");
     state.vars.forEach((v) => {
-      const tr = document.createElement("tr");
-      tr.innerHTML = `<td>${escapeHtml(v.name)}</td><td>${escapeHtml(v.type)}</td><td>${escapeHtml(v.shape)}</td><td>${escapeHtml(v.size_human)}</td>`;
-      const td = document.createElement("td");
+      const card = document.createElement("div");
+      card.className = "bj-var-card";
+      const top = document.createElement("div");
+      top.className = "bj-var-top";
+      top.innerHTML = `<span class="bj-var-name" title="${escapeHtml(v.name)}">${escapeHtml(v.name)}</span><span class="bj-var-type">${escapeHtml(v.type)}</span>`;
+      const bot = document.createElement("div");
+      bot.className = "bj-var-bot";
+      bot.innerHTML = `<span class="bj-var-meta">${escapeHtml(v.shape)} · ${escapeHtml(v.size_human)}</span>`;
       if (v.wrangleable) {
         const b = document.createElement("button");
         b.type = "button"; b.className = "bj-pill-btn"; b.textContent = "Grid";
         b.addEventListener("click", () => openInlineWrangler(currentTab().selected, v.name));
-        td.appendChild(b);
+        bot.appendChild(b);
       }
-      tr.appendChild(td);
-      tbody.appendChild(tr);
+      card.append(top, bot);
+      els.varBody.appendChild(card);
     });
-    table.appendChild(tbody);
-    els.varBody.appendChild(table);
   }
 
   function renderOutput(out, cellIdx) {
@@ -664,9 +829,15 @@
     }
     const data = out.data || {};
     if (data["image/png"]) {
+      const src = `data:image/png;base64,${data["image/png"]}`;
       const img = document.createElement("img");
       img.className = "bj-out-img";
-      img.src = `data:image/png;base64,${data["image/png"]}`;
+      img.src = src;
+      img.title = "Click to zoom & save PNG";
+      img.addEventListener("click", () => {
+        els.lbImg.src = src;
+        els.lightbox.hidden = false;
+      });
       el.appendChild(img);
     } else if (data["text/html"]) {
       const wrap = document.createElement("div");
@@ -701,6 +872,9 @@
     renderRightSidebar();
 
     const tab = currentTab();
+    const fullTitle = `Bloody Jupyter — ${tab.title}`;
+    document.title = fullTitle;
+    rpc("set_title", { title: fullTitle });
     els.docPane.innerHTML = "";
 
     if (tab.kind === "launcher") {
@@ -753,7 +927,17 @@
 
       const gutter = document.createElement("div");
       gutter.className = "bj-gutter";
-      gutter.textContent = cell.cell_type === "markdown" ? "" : `In [${cell.execution_count ?? " "}]:`;
+      if (cell.cell_type !== "markdown") {
+        const lbl = document.createElement("span");
+        lbl.textContent = `In [${cell.execution_count ?? " "}]:`;
+        const play = document.createElement("button");
+        play.type = "button";
+        play.className = "bj-gutter-play";
+        play.title = "Run cell (Shift+Enter)";
+        play.innerHTML = '<svg viewBox="0 0 16 16" width="9" height="9" fill="currentColor" aria-hidden="true"><path d="M5 3.5l7 4.5-7 4.5V3.5z"/></svg>';
+        play.addEventListener("click", (ev) => { ev.stopPropagation(); executeCell(idx, false); });
+        gutter.append(lbl, play);
+      }
 
       const main = document.createElement("div");
       main.className = "bj-cell-main";
@@ -776,7 +960,15 @@
         mkAct("Move Up", "↑", () => { if (idx > 0) { const [x] = tab.cells.splice(idx, 1); tab.cells.splice(idx - 1, 0, x); tab.selected = idx - 1; render(); } }),
         mkAct("Move Down", "↓", () => { if (idx + 1 < tab.cells.length) { const [x] = tab.cells.splice(idx, 1); tab.cells.splice(idx + 1, 0, x); tab.selected = idx + 1; render(); } }),
         mkAct("Duplicate", "+", () => { tab.cells.splice(idx + 1, 0, makeCell(cell.cell_type, cell.source)); tab.selected = idx + 1; render(); }),
-        mkAct("Delete", "×", () => { if (tab.cells.length > 1) { tab.cells.splice(idx, 1); tab.selected = Math.min(tab.selected, tab.cells.length - 1); render(); } })
+        mkAct("Delete", "×", () => {
+          if (tab.cells.length > 1) {
+            const [removed] = tab.cells.splice(idx, 1);
+            state.undoStack.push({ tabId: tab.id, index: idx, cell: removed });
+            tab.selected = Math.min(tab.selected, tab.cells.length - 1);
+            tab.dirty = true;
+            render();
+          }
+        })
       );
       head.appendChild(acts);
       main.appendChild(head);
@@ -809,11 +1001,73 @@
         };
         sync();
 
-        ta.addEventListener("focus", () => { tab.selected = idx; setMode("edit"); els.cellTypeSel.value = cell.cell_type; });
-        ta.addEventListener("input", () => { cell.source = ta.value; tab.dirty = true; sync(); renderTabs(); });
-        ta.addEventListener("keydown", (ev) => {
+        const updateCursor = () => {
+          const before = ta.value.slice(0, ta.selectionStart || 0).split("\n");
+          const ln = before.length;
+          const col = before[before.length - 1].length + 1;
+          els.cellCount.textContent = `Cell ${idx + 1} / ${tab.cells.length} · Ln ${ln}, Col ${col}`;
+        };
+        ta.addEventListener("focus", () => { tab.selected = idx; setMode("edit"); els.cellTypeSel.value = cell.cell_type; updateCursor(); });
+        ta.addEventListener("click", updateCursor);
+        ta.addEventListener("keyup", updateCursor);
+        ta.addEventListener("input", () => { cell.source = ta.value; tab.dirty = true; sync(); renderTabs(); updateCursor(); });
+        let completeMatches = [];
+        let completeStart = 0;
+        let completeEnd = 0;
+        let completeIdx = 0;
+        const hideComplete = () => { els.completeMenu.hidden = true; completeMatches = []; };
+        const acceptComplete = (val) => {
+          ta.value = ta.value.slice(0, completeStart) + val + ta.value.slice(completeEnd);
+          ta.selectionStart = ta.selectionEnd = completeStart + val.length;
+          cell.source = ta.value;
+          tab.dirty = true;
+          sync();
+          hideComplete();
+        };
+        const renderComplete = () => {
+          els.completeMenu.innerHTML = "";
+          completeMatches.slice(0, 20).forEach((m, i) => {
+            const li = document.createElement("li");
+            li.className = "bj-complete-item" + (i === completeIdx ? " active" : "");
+            li.textContent = m;
+            li.addEventListener("mousedown", (e) => { e.preventDefault(); acceptComplete(m); });
+            els.completeMenu.appendChild(li);
+          });
+          const rect = ta.getBoundingClientRect();
+          els.completeMenu.style.left = `${Math.min(rect.left + 12, window.innerWidth - 260)}px`;
+          els.completeMenu.style.top = `${Math.min(rect.bottom + 2, window.innerHeight - 230)}px`;
+          els.completeMenu.hidden = false;
+        };
+        ta.addEventListener("blur", () => setTimeout(hideComplete, 120));
+        ta.addEventListener("keydown", async (ev) => {
+          if (!els.completeMenu.hidden) {
+            if (ev.key === "ArrowDown") { ev.preventDefault(); completeIdx = Math.min(completeMatches.length - 1, completeIdx + 1); renderComplete(); return; }
+            if (ev.key === "ArrowUp") { ev.preventDefault(); completeIdx = Math.max(0, completeIdx - 1); renderComplete(); return; }
+            if (ev.key === "Enter" || ev.key === "Tab") { ev.preventDefault(); acceptComplete(completeMatches[completeIdx]); return; }
+            if (ev.key === "Escape") { ev.preventDefault(); hideComplete(); return; }
+          }
           if (ev.key === "Tab") {
             ev.preventDefault();
+            const pos = ta.selectionStart || 0;
+            const before = ta.value.slice(0, pos);
+            if (cell.cell_type === "code" && /[A-Za-z0-9_.\u0080-\uffff]$/.test(before)) {
+              const resp = await rpc("complete_code", { code: ta.value, cursor_pos: pos });
+              const ms = (resp && resp.ok && resp.result && Array.isArray(resp.result.matches)) ? resp.result.matches : [];
+              if (ms.length === 1) {
+                completeStart = resp.result.cursor_start;
+                completeEnd = resp.result.cursor_end;
+                acceptComplete(ms[0]);
+                return;
+              }
+              if (ms.length > 1) {
+                completeMatches = ms;
+                completeStart = resp.result.cursor_start;
+                completeEnd = resp.result.cursor_end;
+                completeIdx = 0;
+                renderComplete();
+                return;
+              }
+            }
             const spaces = " ".repeat(Number(state.settings.tabWidth) || 4);
             const s = ta.selectionStart;
             const e = ta.selectionEnd;
@@ -996,9 +1250,168 @@
       applySettings();
     });
   });
+  const colReset = document.getElementById("bj-col-reset");
+  if (colReset) colReset.addEventListener("click", () => { state.settings.custom = { ...DEFAULT_CUSTOM }; applySettings(); });
+  const colCopy = document.getElementById("bj-col-copy");
+  if (colCopy) colCopy.addEventListener("click", () => {
+    const json = JSON.stringify(state.settings.custom, null, 2);
+    if (navigator.clipboard) navigator.clipboard.writeText(json).catch(() => {});
+    colCopy.textContent = "Copied";
+    setTimeout(() => { colCopy.textContent = "Copy JSON"; }, 1200);
+  });
   els.setFontSize.addEventListener("change", () => { state.settings.fontSize = els.setFontSize.value; applySettings(); });
   els.setLineNos.addEventListener("change", () => { state.settings.lineNumbers = els.setLineNos.checked; applySettings(); render(); });
   els.setTabWidth.addEventListener("change", () => { state.settings.tabWidth = Number(els.setTabWidth.value); applySettings(); });
+  if (els.setAutoSave) els.setAutoSave.addEventListener("change", () => { state.settings.autoSave = els.setAutoSave.checked; applySettings(); });
+  let aiFetchTimer = null;
+  async function autoFetchAiModels() {
+    const ai = state.settings.ai || {};
+    if (ai.provider !== "ollama" && ai.provider !== "custom" && !ai.apiKey) {
+      els.aiModelStatus.textContent = "Paste API key to auto-fetch models";
+      return;
+    }
+    els.aiModelStatus.textContent = "Fetching models...";
+    const resp = await rpc("ai_list_models", { provider: ai.provider, api_key: ai.apiKey, base_url: ai.baseUrl });
+    const models = (resp && resp.ok && resp.result && Array.isArray(resp.result.models)) ? resp.result.models : [];
+    if (models.length) {
+      els.setAiModel.innerHTML = "";
+      models.forEach((m) => {
+        const o = document.createElement("option");
+        o.value = m; o.textContent = m;
+        els.setAiModel.appendChild(o);
+      });
+      if (ai.model && models.includes(ai.model)) {
+        els.setAiModel.value = ai.model;
+      } else {
+        state.settings.ai.model = models[0];
+        els.setAiModel.value = models[0];
+        saveSettings(state.settings);
+      }
+      els.aiModelStatus.textContent = `${models.length} models loaded`;
+    } else {
+      els.aiModelStatus.textContent = (resp && resp.result && resp.result.error) || (resp && resp.error) || "No models found";
+    }
+  }
+  function scheduleAiModelFetch() {
+    clearTimeout(aiFetchTimer);
+    aiFetchTimer = setTimeout(autoFetchAiModels, 450);
+  }
+  if (els.setAiProvider) {
+    els.setAiProvider.addEventListener("change", () => {
+      state.settings.ai.provider = els.setAiProvider.value;
+      els.setAiModel.innerHTML = "";
+      applySettings();
+      scheduleAiModelFetch();
+    });
+  }
+  if (els.setAiModel) {
+    els.setAiModel.addEventListener("change", () => { state.settings.ai.model = els.setAiModel.value; saveSettings(state.settings); });
+  }
+  if (els.setAiUrl) {
+    els.setAiUrl.addEventListener("input", () => { state.settings.ai.baseUrl = els.setAiUrl.value; saveSettings(state.settings); scheduleAiModelFetch(); });
+  }
+  if (els.setAiKey) {
+    els.setAiKey.addEventListener("input", () => { state.settings.ai.apiKey = els.setAiKey.value.trim(); saveSettings(state.settings); scheduleAiModelFetch(); });
+  }
+  if (els.aiFetchBtn) {
+    els.aiFetchBtn.addEventListener("click", autoFetchAiModels);
+  }
+
+  // Plot Lightbox Save PNG
+  document.getElementById("bj-lb-close").addEventListener("click", () => { els.lightbox.hidden = true; });
+  els.lightbox.addEventListener("click", (ev) => { if (ev.target === els.lightbox) els.lightbox.hidden = true; });
+  els.lbSave.addEventListener("click", () => {
+    const a = document.createElement("a");
+    a.href = els.lbImg.src;
+    a.download = `plot-${Date.now()}.png`;
+    a.click();
+  });
+
+  // Clickable Kernel Switcher Pill
+  document.getElementById("bj-kernel-pill").addEventListener("click", async (ev) => {
+    ev.stopPropagation();
+    if (!els.kernelMenu.hidden) { els.kernelMenu.hidden = true; return; }
+    const rect = ev.currentTarget.getBoundingClientRect();
+    els.kernelMenu.style.left = `${Math.max(8, rect.left - 80)}px`;
+    els.kernelMenu.style.top = `${rect.bottom + 4}px`;
+    els.kernelMenu.innerHTML = '<div class="bj-side-empty">Loading kernels...</div>';
+    els.kernelMenu.hidden = false;
+    const resp = await rpc("list_kernels", {});
+    const kernels = (resp && resp.ok && resp.result && Array.isArray(resp.result.kernels)) ? resp.result.kernels : [];
+    const active = (resp && resp.result && resp.result.active) || "";
+    els.kernelMenu.innerHTML = "";
+    kernels.forEach((k) => {
+      const b = document.createElement("button");
+      b.type = "button"; b.className = "bj-menu-item";
+      b.innerHTML = `<span>${escapeHtml(k.name)}</span><span class="bj-menu-key">${k.name === active ? "Active" : ""}</span>`;
+      b.addEventListener("click", async () => {
+        els.kernelMenu.hidden = true;
+        setKernelStatus("busy", "Switching...");
+        await rpc("switch_kernel", { kernel_name: k.name });
+        setKernelStatus("idle", "Idle");
+      });
+      els.kernelMenu.appendChild(b);
+    });
+  });
+  document.addEventListener("click", () => { els.kernelMenu.hidden = true; });
+
+  // Find & Replace (Ctrl+F)
+  function updateFindMatches() {
+    const q = els.findInput.value;
+    const t = currentTab();
+    state.findHits = [];
+    if (q && t && t.kind === "notebook") {
+      t.cells.forEach((c, idx) => {
+        if (String(c.source || "").toLowerCase().includes(q.toLowerCase())) state.findHits.push(idx);
+      });
+    }
+    state.findIdx = 0;
+    els.findCount.textContent = state.findHits.length ? `1/${state.findHits.length}` : "0/0";
+    if (state.findHits.length) {
+      t.selected = state.findHits[0];
+      render();
+    }
+  }
+  els.findInput.addEventListener("input", updateFindMatches);
+  document.getElementById("bj-find-next").addEventListener("click", () => {
+    if (!state.findHits.length) return;
+    state.findIdx = (state.findIdx + 1) % state.findHits.length;
+    currentTab().selected = state.findHits[state.findIdx];
+    els.findCount.textContent = `${state.findIdx + 1}/${state.findHits.length}`;
+    render();
+  });
+  document.getElementById("bj-find-prev").addEventListener("click", () => {
+    if (!state.findHits.length) return;
+    state.findIdx = (state.findIdx - 1 + state.findHits.length) % state.findHits.length;
+    currentTab().selected = state.findHits[state.findIdx];
+    els.findCount.textContent = `${state.findIdx + 1}/${state.findHits.length}`;
+    render();
+  });
+  document.getElementById("bj-find-replace").addEventListener("click", () => {
+    const q = els.findInput.value;
+    const rep = els.replaceInput.value;
+    const t = currentTab();
+    const cell = t && t.cells[t.selected];
+    if (q && cell) {
+      cell.source = String(cell.source || "").split(q).join(rep);
+      t.dirty = true;
+      updateFindMatches();
+      render();
+    }
+  });
+  document.getElementById("bj-find-close").addEventListener("click", () => { state.findOpen = false; els.findBar.hidden = true; });
+
+  // Background Auto-Save (every 45s)
+  setInterval(() => {
+    if (state.settings.autoSave === false) return;
+    const t = currentTab();
+    if (t && t.kind === "notebook" && t.dirty && t.path) {
+      t.dirty = false;
+      rpc("save_notebook", { path: t.path, cells: t.cells, metadata: t.metadata });
+      els.statusMsg.textContent = "Auto-saved";
+      renderTabs();
+    }
+  }, 45000);
 
   // Keyboard shortcuts
   window.addEventListener("keydown", (ev) => {
@@ -1008,13 +1421,37 @@
     if ((ev.ctrlKey || ev.metaKey) && ev.shiftKey && ev.key.toLowerCase() === "v") { ev.preventDefault(); state.rightOpen = !state.rightOpen; if (state.rightOpen) refreshVars(); renderRightSidebar(); return; }
     if (ev.shiftKey && ev.key === "Enter") { ev.preventDefault(); executeCell(currentTab().selected, true); return; }
     if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter") { ev.preventDefault(); executeCell(currentTab().selected, false); return; }
+    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "f") { ev.preventDefault(); state.findOpen = true; els.findBar.hidden = false; els.findInput.focus(); return; }
     if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "s") { ev.preventDefault(); const t = currentTab(); t.dirty = false; rpc("save_notebook", { path: t.path || t.title, cells: t.cells, metadata: t.metadata }); renderTabs(); return; }
-    if (ev.key === "Escape") { closeMenus(); els.settingsBackdrop.hidden = true; state.paletteOpen = false; els.paletteBackdrop.hidden = true; setMode("command"); if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); return; }
+    if (ev.key === "Escape") { closeMenus(); els.settingsBackdrop.hidden = true; els.lightbox.hidden = true; els.kernelMenu.hidden = true; state.findOpen = false; els.findBar.hidden = true; state.paletteOpen = false; els.paletteBackdrop.hidden = true; setMode("command"); if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); return; }
     if (state.mode !== "command") return;
     const t = currentTab();
     if (t.kind !== "notebook") return;
     if (ev.key === "b") { ev.preventDefault(); t.cells.splice(t.selected + 1, 0, makeCell("code")); t.selected++; render(); }
     else if (ev.key === "a") { ev.preventDefault(); t.cells.splice(t.selected, 0, makeCell("code")); render(); }
+    else if (ev.key.toLowerCase() === "z" && state.undoStack.length) {
+      ev.preventDefault();
+      const last = state.undoStack.pop();
+      if (last && last.tabId === t.id) { t.cells.splice(Math.min(last.index, t.cells.length), 0, last.cell); t.selected = Math.min(last.index, t.cells.length - 1); t.dirty = true; render(); }
+    } else if (ev.key.toLowerCase() === "c" && t.cells[t.selected]) {
+      ev.preventDefault();
+      state.cellClipboard = { ...t.cells[t.selected] };
+    } else if (ev.key.toLowerCase() === "x" && t.cells.length > 1) {
+      ev.preventDefault();
+      const [removed] = t.cells.splice(t.selected, 1);
+      state.cellClipboard = removed;
+      state.undoStack.push({ tabId: t.id, index: t.selected, cell: removed });
+      t.selected = Math.min(t.selected, t.cells.length - 1);
+      t.dirty = true;
+      render();
+    } else if (ev.key.toLowerCase() === "v" && state.cellClipboard) {
+      ev.preventDefault();
+      const copy = makeCell(state.cellClipboard.cell_type, state.cellClipboard.source);
+      t.cells.splice(t.selected + 1, 0, copy);
+      t.selected++;
+      t.dirty = true;
+      render();
+    }
   });
 
   // Inbound events from Blood/native host

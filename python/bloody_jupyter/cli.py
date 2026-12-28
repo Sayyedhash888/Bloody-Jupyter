@@ -11,13 +11,14 @@ from pathlib import Path
 from typing import List, Optional
 
 
-def _binary_name() -> str:
-    return "bloody.exe" if platform.system().lower() == "windows" else "bloody"
+def _binary_name(lite: bool = False) -> str:
+    stem = "bloody-lite" if lite else "bloody"
+    return f"{stem}.exe" if platform.system().lower() == "windows" else stem
 
 
-def locate_binary() -> Path:
-    """Return the path to the bundled native `bloody` executable."""
-    return Path(__file__).resolve().parent / "bin" / _binary_name()
+def locate_binary(lite: bool = False) -> Path:
+    """Return the path to the bundled native `bloody` or `bloody-lite` executable."""
+    return Path(__file__).resolve().parent / "bin" / _binary_name(lite=lite)
 
 
 def _ensure_executable(path: Path) -> None:
@@ -34,13 +35,17 @@ def _ensure_executable(path: Path) -> None:
 
 def main(argv: Optional[List[str]] = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
-    binary_path = locate_binary()
+    is_lite = len(args) >= 2 and args[0] == "jupyter" and args[1] == "lite"
+    if is_lite:
+        args = ["jupyter", *args[2:]]
+    binary_path = locate_binary(lite=is_lite)
     os_name = platform.system()
     arch = platform.machine()
 
     if not binary_path.is_file():
+        label = "bloody-lite" if is_lite else "bloody"
         sys.stderr.write(
-            "bloody-jupyter: bundled native binary not found.\n"
+            f"bloody-jupyter: bundled native `{label}` binary not found.\n"
             f"  Expected: {binary_path}\n"
             f"  Host:     {os_name} ({arch})\n"
             f"  Python:   {sys.version.split()[0]}\n\n"
@@ -56,6 +61,30 @@ def main(argv: Optional[List[str]] = None) -> int:
     env = os.environ.copy()
     env.setdefault("BLOODY_JUPYTER_CWD", os.getcwd())
     env.setdefault("BLOODY_JUPYTER_PYTHON", sys.executable)
+    # Trim Edge WebView2 Chromium overhead on Windows while keeping full HTML/JS plot support.
+    if platform.system().lower() == "windows":
+        env.setdefault(
+            "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+            " ".join([
+                "--js-flags=--max-old-space-size=64",
+                "--renderer-process-limit=1",
+                "--process-per-site",
+                "--disable-extensions",
+                "--disable-background-networking",
+                "--disable-sync",
+                "--disable-component-update",
+                "--disable-breakpad",
+                "--disable-crash-reporter",
+                "--disable-domain-reliability",
+                "--disable-client-side-phishing-detection",
+                "--disable-speech-api",
+                "--mute-audio",
+                "--metrics-recording-only",
+                "--no-default-browser-check",
+                "--no-first-run",
+                "--disable-features=msSmartScreenProtection,msImplicitSignin,msWebOOUI,msPdfOOUI,Translate,MediaRouter,OptimizationHints,AutofillServerCommunication,BackForwardCache,Prerender2,InterestFeedContentSuggestions",
+            ]),
+        )
     ui_dir = Path(__file__).resolve().parent / "ui"
     if ui_dir.is_dir():
         env.setdefault("BLOODY_JUPYTER_UI_DIR", str(ui_dir))

@@ -195,6 +195,30 @@ static std::string bj_extract_payload(const char *req) {
     return req_str;
 }
 
+static void bj_set_webview_low_memory(webview_t w) {
+    if (!w) {
+        return;
+    }
+    void *ctrl_raw = webview_get_native_handle(w, WEBVIEW_NATIVE_HANDLE_KIND_WEBVIEW_CONTROLLER);
+    if (!ctrl_raw) {
+        return;
+    }
+#ifdef __ICoreWebView2_19_INTERFACE_DEFINED__
+    ICoreWebView2Controller *controller = static_cast<ICoreWebView2Controller *>(ctrl_raw);
+    ICoreWebView2 *core = nullptr;
+    if (SUCCEEDED(controller->get_CoreWebView2(&core)) && core) {
+        ICoreWebView2_19 *core19 = nullptr;
+        if (SUCCEEDED(core->QueryInterface(IID_PPV_ARGS(&core19))) && core19) {
+            core19->put_MemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
+            core19->Release();
+        }
+        core->Release();
+    }
+#else
+    (void)ctrl_raw;
+#endif
+}
+
 extern "C" int webview_ensure_decorated(webview_t w) {
     if (!w) {
         return -1;
@@ -219,8 +243,15 @@ extern "C" int webview_ensure_decorated(webview_t w) {
             if (!h_big) h_big = static_cast<HICON>(LoadImageW(nullptr, icon_path, IMAGE_ICON, 48, 48, LR_LOADFROMFILE));
         }
     }
-    if (h_small) SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(h_small));
-    if (h_big) SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(h_big));
+    if (h_small) {
+        SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(h_small));
+        SetClassLongPtrW(hwnd, GCLP_HICONSM, reinterpret_cast<LONG_PTR>(h_small));
+    }
+    if (h_big) {
+        SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(h_big));
+        SetClassLongPtrW(hwnd, GCLP_HICON, reinterpret_cast<LONG_PTR>(h_big));
+    }
+    bj_set_webview_low_memory(w);
     return 0;
 }
 
@@ -335,6 +366,20 @@ extern "C" int webview_bind_bloody(webview_t w) {
                 if (req_str.find("\"toggle_maximize\"") != std::string::npos) {
                     int mx = webview_toggle_maximize(win);
                     webview_return(win, seq_str.c_str(), 0, mx > 0 ? "{\"ok\":true,\"maximized\":true}" : "{\"ok\":true,\"maximized\":false}");
+                    return;
+                }
+                if (req_str.find("\"set_title\"") != std::string::npos) {
+                    std::string p = bj_extract_payload(req);
+                    size_t pos = p.find("\"title\"");
+                    if (pos != std::string::npos) {
+                        size_t q1 = p.find('"', p.find(':', pos) + 1);
+                        size_t q2 = (q1 != std::string::npos) ? p.find('"', q1 + 1) : std::string::npos;
+                        if (q1 != std::string::npos && q2 != std::string::npos) {
+                            std::string t = p.substr(q1 + 1, q2 - q1 - 1);
+                            webview_set_title(win, t.c_str());
+                        }
+                    }
+                    webview_return(win, seq_str.c_str(), 0, "{\"ok\":true}");
                     return;
                 }
                 std::string payload = bj_extract_payload(req);
