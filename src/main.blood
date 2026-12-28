@@ -184,6 +184,7 @@ pub fn main() -> u8 {
             try {
                 let w = bloody_jupyter.ffi.webview.open_window(title, 1280, 820, false)?
                 defer bloody_jupyter.ffi.webview.destroy(w)
+                bloody_jupyter.ffi.webview.bind_bloody_rpc(w)?
                 bloody_jupyter.ffi.webview.init_js(w, init_event_js)?
                 bloody_jupyter.ffi.webview.set_html(w, html)?
                 bloody_jupyter.ffi.webview.run_event_loop(w)

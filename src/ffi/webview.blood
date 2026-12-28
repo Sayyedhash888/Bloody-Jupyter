@@ -38,6 +38,12 @@ extern service LibWebView {
     fn unbind(w: WebView, name: std.ffi.CStr) -> i32 = "webview_unbind"
     fn return_result(w: WebView, seq: std.ffi.CStr, status: i32, result: std.ffi.CStr) -> i32 = "webview_return"
     fn version() -> Option<std.ffi.Ptr<WebViewVersion>> = "webview_version"
+    fn ensure_decorated(w: WebView) -> i32 = "webview_ensure_decorated"
+    fn set_header_title(w: WebView, title: std.ffi.CStr) -> i32 = "webview_set_header_title"
+    fn minimize(w: WebView) -> i32 = "webview_minimize"
+    fn toggle_maximize(w: WebView) -> i32 = "webview_toggle_maximize"
+    fn toggle_fullscreen(w: WebView) -> i32 = "webview_toggle_fullscreen"
+    fn bind_bloody(w: WebView) -> i32 = "webview_bind_bloody"
 }
 
 @derive(Eq, Show)
@@ -65,6 +71,8 @@ pub fn open_window(title: str, width: i32, height: i32, debug: bool) -> WebView 
     if rc_s < 0 && rc_s != WEBVIEW_ERROR_INVALID_ARGUMENT {
         fail WebViewError { code: rc_s, op: "webview_set_size" }
     }
+    let _ = LibWebView.ensure_decorated(w)
+    let _ = LibWebView.set_header_title(w, c_title)
     w
 }
 
@@ -116,6 +124,25 @@ pub fn terminate(w: WebView) needs { LibWebView } {
 
 pub fn destroy(w: WebView) needs { LibWebView } {
     let _ = LibWebView.destroy(w)
+}
+
+pub fn minimize(w: WebView) needs { LibWebView } {
+    let _ = LibWebView.minimize(w)
+}
+
+pub fn toggle_maximize(w: WebView) -> bool needs { LibWebView } {
+    LibWebView.toggle_maximize(w) > 0
+}
+
+pub fn toggle_fullscreen(w: WebView) -> bool needs { LibWebView } {
+    LibWebView.toggle_fullscreen(w) > 0
+}
+
+pub fn bind_bloody_rpc(w: WebView) -> () needs { LibWebView } fails { WebViewError } {
+    let rc = LibWebView.bind_bloody(w)
+    if rc < 0 {
+        fail WebViewError { code: rc, op: "webview_bind_bloody" }
+    }
 }
 
 // Build a JS expression to dispatch a structured JSON event to the notebook UI.
