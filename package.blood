@@ -49,7 +49,8 @@ Package {
             libs: ["zmq", "webview"]
         }
         windows: Link {
-            libs: ["zmq", "webview", "ole32", "comctl32", "shlwapi", "version"]
+            lib_dirs: ["native/win-x64"]
+            libs: ["zmq", "webview", "ole32", "comctl32", "shlwapi", "version", "user32", "shell32", "gdi32", "advapi32"]
         }
         linux: Link {
             libs: ["zmq", "webview", "gtk-3", "webkit2gtk-4.1", "stdc++"]
