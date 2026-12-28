@@ -1,21 +1,27 @@
 #!/usr/bin/env python3
 """Build a platform-tagged native wheel for bloody-jupyter.
 
-On Windows, automatically prepares `native/win-x64/webview.lib` and
-`native/win-x64/zmq.lib` (using real `libzmq*.dll` / `WebView2Loader.dll` when
-available, or compiling the bundled C shims cleanly otherwise) and stages any
-runtime DLLs alongside `bloody.exe` in `python/bloody_jupyter/bin/`.
+On Windows, fetches REAL upstream native dependencies (no stub fallbacks):
+  1. Official prebuilt Windows x64 `libzmq` (`zeromq` conda-forge win-64 archive)
+     -> `native/win-x64/zmq.lib` + `python/bloody_jupyter/bin/libzmq*.dll`
+  2. Official `Microsoft.Web.WebView2` NuGet package (headers + WebView2Loader.dll)
+     and upstream `webview/webview` v0.12.0 header
+     -> compiles `native/win-x64/webview_shim.cpp` into `native/win-x64/webview.lib`
+     -> stages `WebView2Loader.dll` into `python/bloody_jupyter/bin/`
 """
 
 from __future__ import annotations
 
+import json
 import os
 import platform
 import shutil
-import site
 import stat
 import subprocess
 import sys
+import tarfile
+import urllib.request
+import zipfile
 from pathlib import Path
 from typing import List, Optional
 
@@ -23,6 +29,10 @@ ROOT = Path(__file__).resolve().parent.parent
 BIN_DIR = ROOT / "python" / "bloody_jupyter" / "bin"
 DIST_DIR = ROOT / "dist"
 WIN_NATIVE_DIR = ROOT / "native" / "win-x64"
+
+WEBVIEW_HEADER_URL = "https://raw.githubusercontent.com/webview/webview/0.12.0/core/include/webview/webview.h"
+WEBVIEW2_NUGET_INDEX_URL = "https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/index.json"
+CONDA_FORGE_ZMQ_URL = "https://conda.anaconda.org/conda-forge/win-64/zeromq-4.3.4-h0e60522_1.tar.bz2"
 
 
 def detect_platform_tag() -> str:
@@ -59,8 +69,19 @@ def run(cmd: List[str], cwd: Path = ROOT, env: Optional[dict] = None) -> None:
     subprocess.run(cmd, cwd=str(cwd), env=env, check=True)
 
 
-def _find_c_compiler() -> Optional[str]:
-    for name in ("clang", "gcc", "cl"):
+def download_file(url: str, dest: Path) -> Path:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.is_file() and dest.stat().st_size > 0:
+        return dest
+    print(f"Downloading {url} -> {dest}", flush=True)
+    req = urllib.request.Request(url, headers={"User-Agent": "bloody-jupyter-build/0.2"})
+    with urllib.request.urlopen(req, timeout=60) as resp, dest.open("wb") as fh:
+        shutil.copyfileobj(resp, fh)
+    return dest
+
+
+def _find_cxx_compiler() -> Optional[str]:
+    for name in ("cl", "clang++", "g++"):
         found = shutil.which(name)
         if found:
             return found
@@ -68,91 +89,184 @@ def _find_c_compiler() -> Optional[str]:
 
 
 def _find_archiver() -> Optional[str]:
-    for name in ("llvm-ar", "ar", "lib"):
+    for name in ("lib", "llvm-ar", "ar"):
         found = shutil.which(name)
         if found:
             return found
     return None
 
 
-def _find_windows_libzmq_dll() -> Optional[Path]:
-    """Search active Python site-packages and native/win-x64 for a real libzmq*.dll."""
-    search_roots: List[Path] = [WIN_NATIVE_DIR]
-    for sp in site.getsitepackages():
-        sp_path = Path(sp)
-        search_roots.append(sp_path / "pyzmq.libs")
-        search_roots.append(sp_path / "zmq")
-    for root in search_roots:
-        if not root.is_dir():
-            continue
-        for match in sorted(root.glob("libzmq*.dll")):
-            return match
-    return None
+def ensure_real_libzmq_windows() -> List[Path]:
+    """Ensure real `native/win-x64/zmq.lib` and `libzmq*.dll` exist (never a stub)."""
+    zmq_lib = WIN_NATIVE_DIR / "zmq.lib"
+    existing_dlls = sorted(WIN_NATIVE_DIR.glob("libzmq*.dll"))
+    if zmq_lib.is_file() and existing_dlls:
+        return existing_dlls
+
+    # Check common preinstalled locations (vcpkg / conda) before downloading.
+    candidates: List[Path] = []
+    for env_var in ("VCPKG_INSTALLATION_ROOT", "CONDA_PREFIX"):
+        base = os.environ.get(env_var)
+        if base:
+            candidates.append(Path(base))
+            candidates.append(Path(base) / "installed" / "x64-windows")
+
+    for base in candidates:
+        found_libs = list((base / "lib").glob("libzmq*.lib")) + list((base / "Library" / "lib").glob("libzmq*.lib"))
+        found_dlls = list((base / "bin").glob("libzmq*.dll")) + list((base / "Library" / "bin").glob("libzmq*.dll"))
+        if found_libs and found_dlls:
+            shutil.copy2(found_libs[0], zmq_lib)
+            copied_dlls: List[Path] = []
+            for dll in found_dlls:
+                target = WIN_NATIVE_DIR / dll.name
+                shutil.copy2(dll, target)
+                copied_dlls.append(target)
+            print(f"Using preinstalled libzmq from {base}", flush=True)
+            return copied_dlls
+
+    # Download official prebuilt Windows x64 zeromq archive from conda-forge.
+    cache_dir = WIN_NATIVE_DIR / "zeromq"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    archive = download_file(CONDA_FORGE_ZMQ_URL, cache_dir / "zeromq-win64.tar.bz2")
+    extract_dir = cache_dir / "extracted"
+    if not extract_dir.exists():
+        extract_dir.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(archive, "r:bz2") as tf:
+            tf.extractall(extract_dir)
+
+    libs = sorted((extract_dir / "Library" / "lib").glob("libzmq*.lib"))
+    dlls = sorted((extract_dir / "Library" / "bin").glob("libzmq*.dll"))
+    if not libs or not dlls:
+        raise RuntimeError(f"Failed to find libzmq*.lib and libzmq*.dll inside {archive}")
+
+    # Prefer dynamic import library (not static _s.lib) so bloody.exe loads libzmq*.dll.
+    import_lib = next((p for p in libs if "-s-" not in p.name and "_s." not in p.name), libs[0])
+    shutil.copy2(import_lib, zmq_lib)
+
+    staged: List[Path] = []
+    for dll in dlls:
+        target = WIN_NATIVE_DIR / dll.name
+        shutil.copy2(dll, target)
+        staged.append(target)
+    # Also copy any companion runtime DLLs (e.g., libsodium.dll) if bundled.
+    for extra_dll in sorted((extract_dir / "Library" / "bin").glob("libsodium*.dll")):
+        target = WIN_NATIVE_DIR / extra_dll.name
+        shutil.copy2(extra_dll, target)
+        staged.append(target)
+
+    print(f"Extracted real ZeroMQ: {import_lib.name} -> {zmq_lib}", flush=True)
+    return staged
 
 
-def _build_static_lib(c_source: Path, out_lib: Path, cc: str, ar: str) -> None:
-    """Compile a C source file into a static COFF .lib archive."""
-    obj = out_lib.with_suffix(".obj")
-    cc_name = Path(cc).stem.lower()
-    ar_name = Path(ar).stem.lower()
+def ensure_real_webview2_windows() -> List[Path]:
+    """Download WebView2 NuGet + upstream webview.h and compile real `native/win-x64/webview.lib`."""
+    webview_lib = WIN_NATIVE_DIR / "webview.lib"
+    webview2_dir = WIN_NATIVE_DIR / "webview2"
+    webview_hdr_dir = WIN_NATIVE_DIR / "webview"
+    webview_hdr = webview_hdr_dir / "webview" / "webview.h"
 
-    if cc_name == "cl":
-        run([cc, "/nologo", "/O2", "/c", str(c_source), f"/Fo{obj}"])
-    else:
-        run([cc, "-O2", "-c", str(c_source), "-o", str(obj)])
+    # 1. Fetch upstream webview/webview v0.12.0 header.
+    download_file(WEBVIEW_HEADER_URL, webview_hdr)
 
-    if out_lib.exists():
-        out_lib.unlink()
+    # 2. Fetch latest stable Microsoft.Web.WebView2 NuGet package (headers + loader DLL).
+    loader_dll = webview2_dir / "build" / "native" / "x64" / "WebView2Loader.dll"
+    loader_lib = webview2_dir / "build" / "native" / "x64" / "WebView2Loader.dll.lib"
+    if not loader_dll.is_file():
+        with urllib.request.urlopen(WEBVIEW2_NUGET_INDEX_URL, timeout=30) as resp:
+            versions = json.load(resp)["versions"]
+        stable = [v for v in versions if "-" not in v]
+        latest = stable[-1]
+        nupkg_url = f"https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/{latest}/microsoft.web.webview2.{latest}.nupkg"
+        nupkg_path = webview2_dir / f"Microsoft.Web.WebView2.{latest}.nupkg"
+        download_file(nupkg_url, nupkg_path)
+        with zipfile.ZipFile(nupkg_path, "r") as zf:
+            zf.extractall(webview2_dir)
 
-    if ar_name == "lib":
-        run([ar, "/nologo", f"/OUT:{out_lib}", str(obj)])
-    else:
-        run([ar, "rcs", str(out_lib), str(obj)])
+    if not loader_dll.is_file():
+        raise RuntimeError(f"WebView2Loader.dll not found under {webview2_dir}")
 
-    if obj.exists():
-        obj.unlink()
+    # Copy WebView2Loader.dll.lib (if present) so lld-link resolves CreateCoreWebView2EnvironmentWithOptions.
+    runtime_dlls: List[Path] = []
+    staged_loader = WIN_NATIVE_DIR / "WebView2Loader.dll"
+    shutil.copy2(loader_dll, staged_loader)
+    runtime_dlls.append(staged_loader)
+    if loader_lib.is_file():
+        shutil.copy2(loader_lib, WIN_NATIVE_DIR / "WebView2Loader.dll.lib")
+
+    # 3. Compile real webview_shim.cpp -> native/win-x64/webview.lib.
+    if not webview_lib.is_file():
+        cxx = _find_cxx_compiler()
+        ar = _find_archiver()
+        if not cxx or not ar:
+            raise RuntimeError(
+                "No C++ compiler/archiver found on PATH to compile webview_shim.cpp "
+                "(expected MSVC cl + lib, or clang++/g++ + ar)."
+            )
+        src_cpp = WIN_NATIVE_DIR / "webview_shim.cpp"
+        obj = WIN_NATIVE_DIR / "webview.obj"
+        inc_wv = webview_hdr_dir
+        inc_wv2 = webview2_dir / "build" / "native" / "include"
+
+        cxx_name = Path(cxx).stem.lower()
+        ar_name = Path(ar).stem.lower()
+
+        if cxx_name == "cl":
+            run(
+                [
+                    cxx,
+                    "/nologo",
+                    "/std:c++17",
+                    "/O2",
+                    "/EHsc",
+                    "/DUNICODE",
+                    "/D_UNICODE",
+                    "/DWEBVIEW_STATIC",
+                    "/DWEBVIEW_EDGE",
+                    f"/I{inc_wv}",
+                    f"/I{inc_wv2}",
+                    "/c",
+                    str(src_cpp),
+                    f"/Fo{obj}",
+                ]
+            )
+        else:
+            run(
+                [
+                    cxx,
+                    "-std=c++17",
+                    "-O2",
+                    "-DUNICODE",
+                    "-D_UNICODE",
+                    "-DWEBVIEW_STATIC",
+                    "-DWEBVIEW_EDGE",
+                    f"-I{inc_wv}",
+                    f"-I{inc_wv2}",
+                    "-c",
+                    str(src_cpp),
+                    "-o",
+                    str(obj),
+                ]
+            )
+
+        if ar_name == "lib":
+            args = [ar, "/nologo", f"/OUT:{webview_lib}", str(obj)]
+            if loader_lib.is_file():
+                args.append(str(loader_lib))
+            run(args)
+        else:
+            run([ar, "rcs", str(webview_lib), str(obj)])
+
+        if obj.exists():
+            obj.unlink()
+
+    return runtime_dlls
 
 
 def prepare_windows_native_libs() -> List[Path]:
-    """Ensure native/win-x64 contains webview.lib and zmq.lib; return runtime DLLs to bundle."""
     WIN_NATIVE_DIR.mkdir(parents=True, exist_ok=True)
     runtime_dlls: List[Path] = []
-
-    cc = _find_c_compiler()
-    ar = _find_archiver()
-
-    # 1. Resolve webview.lib
-    webview_lib = WIN_NATIVE_DIR / "webview.lib"
-    webview_shim = WIN_NATIVE_DIR / "webview_shim.c"
-    if not webview_lib.is_file():
-        if not cc or not ar:
-            raise RuntimeError(
-                "Missing native/win-x64/webview.lib and no C compiler/archiver found on PATH "
-                "(expected clang/gcc + ar or MSVC cl/lib)."
-            )
-        print("Building native/win-x64/webview.lib from webview_shim.c ...", flush=True)
-        _build_static_lib(webview_shim, webview_lib, cc, ar)
-
-    loader_dll = WIN_NATIVE_DIR / "WebView2Loader.dll"
-    if loader_dll.is_file():
-        runtime_dlls.append(loader_dll)
-
-    # 2. Resolve zmq.lib (+ libzmq*.dll if present)
-    zmq_lib = WIN_NATIVE_DIR / "zmq.lib"
-    zmq_dll = _find_windows_libzmq_dll()
-    if zmq_dll is not None:
-        print(f"Found real libzmq DLL: {zmq_dll}", flush=True)
-        runtime_dlls.append(zmq_dll)
-
-    if not zmq_lib.is_file():
-        zmq_shim = WIN_NATIVE_DIR / "zmq_shim.c"
-        if not cc or not ar:
-            raise RuntimeError(
-                "Missing native/win-x64/zmq.lib and no C compiler/archiver found on PATH."
-            )
-        print("Building native/win-x64/zmq.lib from zmq_shim.c ...", flush=True)
-        _build_static_lib(zmq_shim, zmq_lib, cc, ar)
-
+    runtime_dlls.extend(ensure_real_libzmq_windows())
+    runtime_dlls.extend(ensure_real_webview2_windows())
     return runtime_dlls
 
 
@@ -160,7 +274,7 @@ def locate_built_binary(is_windows: bool) -> Path:
     exe_name = "bloody.exe" if is_windows else "bloody"
     candidates = [
         ROOT / exe_name,
-        ROOT / "bloody_jupyter.exe" if is_windows else ROOT / "bloody_jupyter",
+        ROOT / ("bloody_jupyter.exe" if is_windows else "bloody_jupyter"),
         ROOT / "target" / "release" / exe_name,
         ROOT / ".blood" / "bin" / exe_name,
     ]
@@ -189,7 +303,7 @@ def main() -> int:
     out_bin = ROOT / exe_name
     run(["blood", "build", "bloody_jupyter.main", "--release", "-o", str(out_bin)], env=build_env)
 
-    # 2. Stage binary (and any runtime DLLs) into python/bloody_jupyter/bin/.
+    # 2. Stage binary and runtime DLLs into python/bloody_jupyter/bin/.
     BIN_DIR.mkdir(parents=True, exist_ok=True)
     built = locate_built_binary(is_windows)
     dest = BIN_DIR / exe_name

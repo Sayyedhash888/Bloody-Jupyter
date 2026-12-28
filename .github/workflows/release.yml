@@ -58,15 +58,15 @@ jobs:
         run: |
           brew install zeromq
 
-      - name: Install native deps (Windows)
+      - name: Configure MSVC environment (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Note Windows native deps
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          if (Get-Command vcpkg -ErrorAction SilentlyContinue) {
-            vcpkg install zeromq:x64-windows webview2:x64-windows
-          } else {
-            Write-Host "Ensure zeromq and WebView2 headers/libs are available on runner PATH."
-          }
+          Write-Host "scripts/build_wheel.py downloads real libzmq (conda-forge win-64), Microsoft.Web.WebView2 NuGet, and webview/webview.h automatically."
 
       - name: Download and install Blood compiler
         shell: bash
