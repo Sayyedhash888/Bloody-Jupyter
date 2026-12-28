@@ -1,6 +1,7 @@
 // Real Windows WebView2 bridge wrapping the upstream webview/webview C++ header.
-// No no-op stubs: webview_create, webview_bind, webview_eval, webview_set_html,
-// webview_run, and webview_toggle_fullscreen delegate directly to Win32 + WebView2.
+// Exposes window controls (minimize, maximize, fullscreen) and wires
+// `webview_bind_bloody` to a persistent `<python> -m bloody_jupyter.bridge`
+// child process via Win32 anonymous pipes (`CREATE_NO_WINDOW`).
 
 #define WEBVIEW_STATIC
 #define WEBVIEW_EDGE
@@ -11,8 +12,188 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
 static int g_bj_win_fullscreen = 0;
 static WINDOWPLACEMENT g_bj_win_placement = { sizeof(WINDOWPLACEMENT) };
+
+static std::mutex g_bj_rpc_mutex;
+static HANDLE g_bj_to_py = NULL;
+static HANDLE g_bj_from_py = NULL;
+static HANDLE g_bj_py_proc = NULL;
+static std::string g_bj_rx_buf;
+static unsigned long g_bj_next_id = 1;
+
+static std::wstring bj_get_python_exe() {
+    wchar_t buf[MAX_PATH * 2];
+    DWORD len = GetEnvironmentVariableW(L"BLOODY_JUPYTER_PYTHON", buf, MAX_PATH * 2);
+    if (len > 0 && len < MAX_PATH * 2) {
+        return std::wstring(buf, len);
+    }
+    return L"python";
+}
+
+static void bj_close_bridge_handles() {
+    if (g_bj_to_py) {
+        CloseHandle(g_bj_to_py);
+        g_bj_to_py = NULL;
+    }
+    if (g_bj_from_py) {
+        CloseHandle(g_bj_from_py);
+        g_bj_from_py = NULL;
+    }
+    if (g_bj_py_proc) {
+        CloseHandle(g_bj_py_proc);
+        g_bj_py_proc = NULL;
+    }
+    g_bj_rx_buf.clear();
+}
+
+static bool bj_ensure_python_bridge() {
+    if (g_bj_to_py && g_bj_from_py) {
+        DWORD exit_code = 0;
+        if (g_bj_py_proc && GetExitCodeProcess(g_bj_py_proc, &exit_code) && exit_code == STILL_ACTIVE) {
+            return true;
+        }
+        bj_close_bridge_handles();
+    }
+
+    SECURITY_ATTRIBUTES sa = {};
+    sa.nLength = sizeof(SECURITY_ATTRIBUTES);
+    sa.bInheritHandle = TRUE;
+    sa.lpSecurityDescriptor = NULL;
+
+    HANDLE child_stdin_r = NULL, child_stdin_w = NULL;
+    HANDLE child_stdout_r = NULL, child_stdout_w = NULL;
+
+    if (!CreatePipe(&child_stdin_r, &child_stdin_w, &sa, 0)) {
+        return false;
+    }
+    if (!CreatePipe(&child_stdout_r, &child_stdout_w, &sa, 0)) {
+        CloseHandle(child_stdin_r);
+        CloseHandle(child_stdin_w);
+        return false;
+    }
+
+    // Ensure the parent-side pipe ends are NOT inherited by the child process.
+    SetHandleInformation(child_stdin_w, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(child_stdout_r, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOW si = {};
+    si.cb = sizeof(STARTUPINFOW);
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdInput = child_stdin_r;
+    si.hStdOutput = child_stdout_w;
+    si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+
+    PROCESS_INFORMATION pi = {};
+    std::wstring py_exe = bj_get_python_exe();
+    std::wstring cmd_w = L"\"" + py_exe + L"\" -u -m bloody_jupyter.bridge";
+    std::vector<wchar_t> cmd_buf(cmd_w.begin(), cmd_w.end());
+    cmd_buf.push_back(L'\0');
+
+    BOOL ok = CreateProcessW(
+        NULL,
+        cmd_buf.data(),
+        NULL,
+        NULL,
+        TRUE,
+        CREATE_NO_WINDOW,
+        NULL,
+        NULL,
+        &si,
+        &pi
+    );
+
+    CloseHandle(child_stdin_r);
+    CloseHandle(child_stdout_w);
+
+    if (!ok) {
+        CloseHandle(child_stdin_w);
+        CloseHandle(child_stdout_r);
+        return false;
+    }
+
+    CloseHandle(pi.hThread);
+    g_bj_to_py = child_stdin_w;
+    g_bj_from_py = child_stdout_r;
+    g_bj_py_proc = pi.hProcess;
+    g_bj_rx_buf.clear();
+    return true;
+}
+
+static std::string bj_call_python_bridge(const std::string &payload_json) {
+    std::lock_guard<std::mutex> lock(g_bj_rpc_mutex);
+    if (!bj_ensure_python_bridge()) {
+        return "{\"ok\":false,\"error\":\"failed to start python -m bloody_jupyter.bridge\"}";
+    }
+
+    unsigned long req_id = g_bj_next_id++;
+    std::string line = payload_json;
+    for (char &c : line) {
+        if (c == '\n' || c == '\r') c = ' ';
+    }
+    if (!line.empty() && line.front() == '{') {
+        line = "{\"id\":" + std::to_string(req_id) + "," + line.substr(1);
+    }
+    line.push_back('\n');
+
+    DWORD written = 0;
+    if (!WriteFile(g_bj_to_py, line.data(), static_cast<DWORD>(line.size()), &written, NULL)) {
+        bj_close_bridge_handles();
+        return "{\"ok\":false,\"error\":\"bridge write failed\"}";
+    }
+
+    for (;;) {
+        size_t nl = g_bj_rx_buf.find('\n');
+        if (nl != std::string::npos) {
+            std::string resp = g_bj_rx_buf.substr(0, nl);
+            g_bj_rx_buf.erase(0, nl + 1);
+            if (!resp.empty() && resp.back() == '\r') {
+                resp.pop_back();
+            }
+            return resp.empty() ? "{\"ok\":false,\"error\":\"empty bridge response\"}" : resp;
+        }
+        char buf[8192];
+        DWORD read_bytes = 0;
+        if (!ReadFile(g_bj_from_py, buf, sizeof(buf), &read_bytes, NULL) || read_bytes == 0) {
+            bj_close_bridge_handles();
+            return "{\"ok\":false,\"error\":\"bridge pipe closed\"}";
+        }
+        g_bj_rx_buf.append(buf, read_bytes);
+    }
+}
+
+static std::string bj_extract_payload(const char *req) {
+    std::string req_str(req ? req : "[]");
+    if (req_str.size() >= 4 && req_str[0] == '[' && req_str[1] == '"') {
+        std::string unesc;
+        for (size_t i = 2; i + 1 < req_str.size(); i++) {
+            if (req_str[i] == '\\' && i + 1 < req_str.size()) {
+                char nx = req_str[++i];
+                if (nx == 'n') unesc.push_back('\n');
+                else if (nx == 'r') unesc.push_back('\r');
+                else if (nx == 't') unesc.push_back('\t');
+                else unesc.push_back(nx);
+            } else if (req_str[i] == '"') {
+                break;
+            } else {
+                unesc.push_back(req_str[i]);
+            }
+        }
+        if (!unesc.empty() && unesc[0] == '{') {
+            return unesc;
+        }
+    }
+    return req_str;
+}
 
 extern "C" int webview_ensure_decorated(webview_t w) {
     if (!w) {
@@ -125,23 +306,28 @@ extern "C" int webview_bind_bloody(webview_t w) {
             m,
             [](const char *seq, const char *req, void *arg) {
                 webview_t win = static_cast<webview_t>(arg);
+                std::string seq_str(seq ? seq : "");
                 std::string req_str(req ? req : "[]");
                 if (req_str.find("\"toggle_fullscreen\"") != std::string::npos) {
                     int fs = webview_toggle_fullscreen(win);
-                    webview_return(win, seq, 0, fs > 0 ? "{\"ok\":true,\"fullscreen\":true}" : "{\"ok\":true,\"fullscreen\":false}");
+                    webview_return(win, seq_str.c_str(), 0, fs > 0 ? "{\"ok\":true,\"fullscreen\":true}" : "{\"ok\":true,\"fullscreen\":false}");
                     return;
                 }
                 if (req_str.find("\"minimize_window\"") != std::string::npos) {
                     webview_minimize(win);
-                    webview_return(win, seq, 0, "{\"ok\":true}");
+                    webview_return(win, seq_str.c_str(), 0, "{\"ok\":true}");
                     return;
                 }
                 if (req_str.find("\"toggle_maximize\"") != std::string::npos) {
                     int mx = webview_toggle_maximize(win);
-                    webview_return(win, seq, 0, mx > 0 ? "{\"ok\":true,\"maximized\":true}" : "{\"ok\":true,\"maximized\":false}");
+                    webview_return(win, seq_str.c_str(), 0, mx > 0 ? "{\"ok\":true,\"maximized\":true}" : "{\"ok\":true,\"maximized\":false}");
                     return;
                 }
-                webview_return(win, seq, 0, "{\"ok\":true,\"result\":{}}");
+                std::string payload = bj_extract_payload(req);
+                std::thread([win, seq_str, payload]() {
+                    std::string result = bj_call_python_bridge(payload);
+                    webview_return(win, seq_str.c_str(), 0, result.c_str());
+                }).detach();
             },
             w
         );

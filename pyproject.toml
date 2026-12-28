@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bloody-jupyter"
-version = "0.2.0"
+version = "0.2.1"
 description = "Ultra-lightweight native desktop Jupyter client written in Blood with Data Wrangler, Variable Inspector, and zero HTTP server."
 readme = "README.md"
 license = { text = "MIT" }

@@ -151,29 +151,58 @@ class KernelBridge:
             self.km = None
 
 
-def list_workspace_files(root: str = ".") -> List[Dict[str, Any]]:
-    """List workspace files relevant to notebooks, code, data, and SQL."""
-    base = Path(root).resolve()
-    allowed = {".ipynb", ".py", ".csv", ".parquet", ".sql", ".md", ".json"}
-    items: List[Dict[str, Any]] = []
-    if not base.is_dir():
-        return items
-    for entry in sorted(base.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower())):
+def list_workspace_files(root: Optional[str] = None, subpath: str = "") -> Dict[str, Any]:
+    """List workspace directories first, then files, supporting subfolder navigation."""
+    base_str = root if (root and root != ".") else (os.environ.get("BLOODY_JUPYTER_CWD") or os.getcwd())
+    base = Path(base_str).resolve()
+    target = (base / subpath).resolve() if subpath else base
+    if not target.is_dir():
+        return {"root": str(base), "current": str(target), "subpath": "", "files": []}
+
+    allowed = {".ipynb", ".py", ".csv", ".parquet", ".sql", ".md", ".json", ".txt"}
+    dirs: List[Dict[str, Any]] = []
+    files: List[Dict[str, Any]] = []
+
+    for entry in target.iterdir():
         if entry.name.startswith(".") or entry.name == "__pycache__":
             continue
+        try:
+            rel = str(entry.relative_to(base)).replace("\\", "/")
+        except ValueError:
+            rel = entry.name
         if entry.is_dir():
-            items.append({"name": entry.name, "path": str(entry), "kind": "dir"})
+            dirs.append({
+                "name": entry.name,
+                "path": str(entry),
+                "rel": rel,
+                "kind": "dir",
+                "is_dir": True,
+                "size": 0,
+                "ext": "",
+            })
         elif entry.suffix.lower() in allowed:
-            items.append(
-                {
-                    "name": entry.name,
-                    "path": str(entry),
-                    "kind": "file",
-                    "ext": entry.suffix.lower(),
-                    "size": entry.stat().st_size,
-                }
-            )
-    return items
+            files.append({
+                "name": entry.name,
+                "path": str(entry),
+                "rel": rel,
+                "kind": "file",
+                "is_dir": False,
+                "size": entry.stat().st_size,
+                "ext": entry.suffix.lower(),
+            })
+
+    dirs.sort(key=lambda d: d["name"].lower())
+    files.sort(key=lambda f: f["name"].lower())
+    try:
+        cur_sub = "" if target == base else str(target.relative_to(base)).replace("\\", "/")
+    except ValueError:
+        cur_sub = ""
+    return {
+        "root": str(base),
+        "current": str(target),
+        "subpath": cur_sub,
+        "files": dirs + files,
+    }
 
 
 def handle_rpc_loop() -> int:
@@ -199,9 +228,9 @@ def handle_rpc_loop() -> int:
                 bridge.restart()
                 result = {"status": "ok"}
             elif method == "list_files":
-                result = {"files": list_workspace_files(req.get("root", "."))}
+                result = list_workspace_files(req.get("root"), req.get("subpath", ""))
             elif method == "open_file":
-                p = Path(req.get("path", ""))
+                p = Path(req.get("path", "") or os.environ.get("BLOODY_JUPYTER_OPEN_FILE", ""))
                 result = {"path": str(p), "content": p.read_text(encoding="utf-8", errors="replace")}
             elif method == "shutdown":
                 bridge.shutdown()

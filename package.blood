@@ -1,6 +1,6 @@
 Package {
     name: "bloody_jupyter"
-    version: "0.1.0"
+    version: "0.2.1"
     entry: "bloody_jupyter.main"
     src: "src"
     ffi: Ffi {
@@ -60,7 +60,7 @@ Package {
         }
         linux: Link {
             lib_dirs: ["native/unix"]
-            libs: ["zmq", "webview", "gtk-3", "webkit2gtk-4.1", "javascriptcoregtk-4.1", "gtk-3", "gdk-3", "gobject-2.0", "glib-2.0", "gio-2.0", "stdc++"]
+            libs: ["zmq", "webview", "webkit2gtk-4.1", "javascriptcoregtk-4.1", "gtk-3", "gdk-3", "gobject-2.0", "glib-2.0", "gio-2.0", "stdc++"]
         }
         macos: Link {
             lib_dirs: ["native/unix"]

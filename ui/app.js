@@ -53,6 +53,7 @@
     leftOpen: true,
     rightOpen: false,
     files: [],
+    currentSubpath: "",
     vars: [],
     tabs: [makeNotebookTab("untitled.ipynb")],
     activeTab: 0,
@@ -255,10 +256,18 @@
     }
   }
 
-  async function refreshFiles() {
-    const resp = await rpc("list_files", { root: "." });
-    state.files = (resp && resp.ok && resp.result && Array.isArray(resp.result.files)) ? resp.result.files : [];
-    renderLeftSidebar();
+  async function refreshFiles(subpath = state.currentSubpath, retry = true) {
+    const resp = await rpc("list_files", { subpath });
+    if (resp && resp.ok && resp.result && Array.isArray(resp.result.files)) {
+      state.files = resp.result.files;
+      state.currentSubpath = resp.result.subpath || "";
+      renderLeftSidebar();
+    } else if (retry) {
+      setTimeout(() => refreshFiles(subpath, false), 300);
+    } else {
+      state.files = [];
+      renderLeftSidebar();
+    }
   }
 
   async function refreshVars() {
@@ -314,18 +323,36 @@
 
     els.sideContent.innerHTML = "";
     if (state.leftTab === "files") {
-      els.sideTitle.textContent = "FILES";
+      els.sideTitle.textContent = state.currentSubpath ? state.currentSubpath.toUpperCase() : "FILES";
+      if (state.currentSubpath) {
+        const up = document.createElement("button");
+        up.type = "button";
+        up.className = "bj-file-row";
+        up.textContent = "..";
+        up.addEventListener("click", () => {
+          const parts = state.currentSubpath.split("/").filter(Boolean);
+          parts.pop();
+          refreshFiles(parts.join("/"), false);
+        });
+        els.sideContent.appendChild(up);
+      }
       if (!state.files.length) {
-        els.sideContent.innerHTML = '<p class="bj-side-empty">Click refresh to load workspace files.</p>';
+        const p = document.createElement("p");
+        p.className = "bj-side-empty";
+        p.textContent = "No files in this folder.";
+        els.sideContent.appendChild(p);
         return;
       }
       state.files.forEach((f) => {
+        const isDir = Boolean(f.is_dir || f.kind === "dir");
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = "bj-file-row";
-        btn.textContent = f.kind === "dir" ? `${f.name}/` : f.name;
+        btn.textContent = isDir ? `${f.name}/` : f.name;
         btn.addEventListener("click", async () => {
-          if (f.kind === "file") {
+          if (isDir) {
+            refreshFiles(f.rel || (state.currentSubpath ? `${state.currentSubpath}/${f.name}` : f.name), false);
+          } else {
             const resp = await rpc("open_file", { path: f.path });
             const nb = makeNotebookTab(f.name, f.ext === ".sql" ? "sql" : "code");
             if (resp && resp.ok && resp.result && typeof resp.result.content === "string") {

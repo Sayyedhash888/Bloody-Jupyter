@@ -54,9 +54,20 @@ def main(argv: Optional[List[str]] = None) -> int:
     _ensure_executable(binary_path)
 
     env = os.environ.copy()
+    env.setdefault("BLOODY_JUPYTER_CWD", os.getcwd())
+    env.setdefault("BLOODY_JUPYTER_PYTHON", sys.executable)
     ui_dir = Path(__file__).resolve().parent / "ui"
     if ui_dir.is_dir():
         env.setdefault("BLOODY_JUPYTER_UI_DIR", str(ui_dir))
+
+    # If the user passed a file argument (`bloody jupyter path/to/file.ipynb`), expose it to the bridge.
+    for arg in args:
+        if arg == "jupyter" or arg.startswith("-"):
+            continue
+        candidate = Path(arg)
+        if candidate.exists() or arg.lower().endswith((".ipynb", ".py", ".sql")):
+            env["BLOODY_JUPYTER_OPEN_FILE"] = str(candidate.resolve())
+            break
 
     try:
         return subprocess.call([str(binary_path), *args], env=env)
