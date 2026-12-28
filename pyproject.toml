@@ -50,4 +50,4 @@ include-package-data = true
 where = ["python"]
 
 [tool.setuptools.package-data]
-bloody_jupyter = ["bin/*"]
+bloody_jupyter = ["bin/*", "ui/*"]

@@ -53,8 +53,13 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     _ensure_executable(binary_path)
 
+    env = os.environ.copy()
+    ui_dir = Path(__file__).resolve().parent / "ui"
+    if ui_dir.is_dir():
+        env.setdefault("BLOODY_JUPYTER_UI_DIR", str(ui_dir))
+
     try:
-        return subprocess.call([str(binary_path), *args])
+        return subprocess.call([str(binary_path), *args], env=env)
     except OSError as exc:
         sys.stderr.write(
             "bloody-jupyter: failed to execute bundled native binary.\n"

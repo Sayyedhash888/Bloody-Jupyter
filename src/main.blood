@@ -51,13 +51,87 @@ pub fn parse_args(raw: Vec<str>) -> CliArgs {
 
 pub fn usage_lines() -> str {
     let b = std.bytes.Bytes.new()
-    b.push_str("Bloody Jupyter (bloody-jupyter 0.1.0)\n")
+    b.push_str("Bloody Jupyter (bloody-jupyter 0.2.0)\n")
     b.push_str("Ultra-lightweight native Jupyter client written in Blood.\n\n")
     b.push_str("Usage:\n")
     b.push_str("  bloody jupyter [file.ipynb] [--kernel <name>] [--python <path>] [--clean-save]\n")
     b.push_str("  bloody jupyter --list-kernels\n")
     b.push_str("  bloody jupyter --help\n")
     std.bytes.Bytes.into_str(move b) ?? ""
+}
+
+// Inline external theme.css and app.js into index.html so webview_set_html
+// renders the entire UI with zero HTTP server and zero localhost ports.
+pub fn inline_ui_assets(index_html: str, theme_css: str, app_js: str) -> str {
+    let with_css = index_html.replace(
+        "<link rel=\"stylesheet\" href=\"theme.css\" />",
+        "<style>\n$theme_css\n</style>",
+    )
+    with_css.replace(
+        "<script src=\"app.js\"></script>",
+        "<script>\n$app_js\n</script>",
+    )
+}
+
+pub fn fallback_html(nb_path: str, kernel_name: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("<!doctype html><html><head><meta charset=\"utf-8\"><title>Bloody Jupyter</title>")
+    b.push_str("<style>body{margin:0;padding:24px;background:#FAF7F2;color:#2B1E16;font-family:system-ui,sans-serif;}")
+    b.push_str(".card{background:#FFFFFF;border:1px solid #DFD4C6;border-left:3px solid #5DACA7;border-radius:6px;padding:16px 20px;max-width:720px;margin:40px auto;}")
+    b.push_str("code{background:#F2EAE0;padding:2px 6px;border-radius:4px;}</style></head>")
+    b.push_str("<body><div class=\"card\"><h2>Bloody Jupyter</h2>")
+    b.push_str("<p>Notebook: <code>$nb_path</code> · Kernel: <code>$kernel_name</code></p>")
+    b.push_str("<p>Bundled <code>ui/index.html</code> was not found in the current directory or alongside the binary.</p>")
+    b.push_str("</div></body></html>")
+    std.bytes.Bytes.into_str(move b) ?? "<!doctype html><html><body>Bloody Jupyter</body></html>"
+}
+
+fn try_read_ui_dir(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let index_path = std.path.join(dir, "index.html")
+    if !(std.sys.Fs.exists(index_path) ?? false) {
+        return .None
+    }
+    let html = try { std.sys.Fs.read_text(index_path)? } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    let css = try { std.sys.Fs.read_text(std.path.join(dir, "theme.css"))? } catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+    let js = try { std.sys.Fs.read_text(std.path.join(dir, "app.js"))? } catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+    .Some(inline_ui_assets(html, css, js))
+}
+
+pub fn load_bundled_ui(nb_path: str, kernel_name: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    // 1. Check BLOODY_JUPYTER_UI_DIR env override (set by Python CLI launcher).
+    if std.sys.Env.var("BLOODY_JUPYTER_UI_DIR") is .Some(env_dir) {
+        if try_read_ui_dir(env_dir) is .Some(doc) {
+            return doc
+        }
+    }
+    // 2. Check ./ui relative to the current working directory.
+    if try_read_ui_dir("ui") is .Some(doc) {
+        return doc
+    }
+    // 3. Check ./python/bloody_jupyter/ui when run from repo root.
+    if try_read_ui_dir("python/bloody_jupyter/ui") is .Some(doc) {
+        return doc
+    }
+    fallback_html(nb_path, kernel_name)
+}
+
+pub fn build_load_notebook_event_json(nb_path: str, kernel_name: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"type\":\"load_notebook\",\"title\":")
+    std.json.push_str_with(mut b, nb_path, std.json.PutStrOptions {})
+    b.push_str(",\"kernel\":")
+    std.json.push_str_with(mut b, kernel_name, std.json.PutStrOptions {})
+    b.push_str("}")
+    std.bytes.Bytes.into_str(move b) ?? "{}"
 }
 
 pub fn main() -> u8 {
@@ -99,9 +173,32 @@ pub fn main() -> u8 {
         let sess = bloody_jupyter.session.Session.new(move nb, move cli.kernel_name, move cli.python_path)
         sess.clean_save = cli.clean_save
         let _active = sess
-        let msg = "Bloody Jupyter ready for '$nb_path' (kernel: $kernel_display)\n"
-        let _ = try { std.sys.Stdio.write_out(msg)? } catch { std.sys.IoError { .. } => () }
-        0u8
+
+        let html = load_bundled_ui(nb_path, kernel_display)
+        let title = "Bloody Jupyter — $nb_path"
+        let init_event_js = bloody_jupyter.ffi.webview.build_push_event_js(
+            build_load_notebook_event_json(nb_path, kernel_display),
+        )
+
+        provide { bloody_jupyter.ffi.webview.LibWebView, std.mem.Arena } {
+            try {
+                let w = bloody_jupyter.ffi.webview.open_window(title, 1280, 820, false)?
+                defer bloody_jupyter.ffi.webview.destroy(w)
+                bloody_jupyter.ffi.webview.init_js(w, init_event_js)?
+                bloody_jupyter.ffi.webview.set_html(w, html)?
+                bloody_jupyter.ffi.webview.run_event_loop(w)
+                0u8
+            } catch {
+                bloody_jupyter.ffi.webview.WebViewError { code, op } => {
+                    std.sys.Stdio.eprintln("bloody-jupyter: webview error in $op (code $code)")
+                    1u8
+                },
+                std.Malformed { at } => {
+                    std.sys.Stdio.eprintln("bloody-jupyter: invalid UTF-8 at byte $at")
+                    1u8
+                },
+            }
+        }
     }
 }
 
@@ -120,4 +217,13 @@ test "parse_args handles subcommand, file, kernel, and python flags" {
     assert parsed.python_path == .Some("/opt/venv/bin/python")
     assert parsed.clean_save == true
     assert parsed.show_help == false
+}
+
+test "inline_ui_assets embeds css and js directly into html" {
+    let tpl = "<link rel=\"stylesheet\" href=\"theme.css\" /><script src=\"app.js\"></script>"
+    let out = inline_ui_assets(tpl, "body{color:#2B1E16}", "console.log(1)")
+    assert out.contains("<style>")
+    assert out.contains("#2B1E16")
+    assert out.contains("<script>")
+    assert out.contains("console.log(1)")
 }

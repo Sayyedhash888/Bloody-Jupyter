@@ -359,6 +359,15 @@ def main() -> int:
             shutil.copy2(dll, dll_dest)
             print(f"Staged DLL:    {dll_dest} ({dll_dest.stat().st_size} bytes)", flush=True)
 
+    # 2b. Stage UI assets alongside the Python package so `bloody jupyter` finds them from any cwd.
+    ui_src = ROOT / "ui"
+    ui_dst = ROOT / "python" / "bloody_jupyter" / "ui"
+    if ui_src.is_dir():
+        if ui_dst.exists():
+            shutil.rmtree(ui_dst)
+        shutil.copytree(ui_src, ui_dst)
+        print(f"Staged UI:     {ui_dst}", flush=True)
+
     # 3. Clean previous wheels and build a fresh wheel into dist/.
     if DIST_DIR.exists():
         for old_whl in DIST_DIR.glob("*.whl"):
