@@ -31,23 +31,23 @@ Both modes share the same Bloody Jupyter workspace layout, themes (`Modest Light
 
 | Feature | Normal (`bloody jupyter`) | Lite (`bloody jupyter lite`) |
 |---|---|---|
-| **Renderer** | System WebView (Edge WebView2 / WebKitGTK / WKWebView) | Blood Native GPU (`pkg/ui` — zero Chromium) |
-| **UI RAM** | ~150–275 MB idle (Windows WebView2 floor) | ~15–45 MB idle (~45–170 MB active) |
-| **Code Editor** | Syntax-highlighted multiline editor, Tab autocomplete, Find & Replace (`Ctrl+F`) | Lightweight monospace editor (`FACE_MONO`) with multi-line `.ipynb` display |
-| **Data Wrangler** | Full interactive inline grid, SVG mini-histograms, Drop NA, Fill NA, Dedup, Summary, Export CSV | Native GPU bordered grid, 8-bin column mini-histograms, Drop NA, Fill NA, Dedup, Summary, Export CSV, cached CSV pagination |
-| **Kernel Execution** | Persistent `ipykernel` / ZeroMQ session (all variables stay live) | Fast single-shot Run All + shared notebook context (`cwd` auto-synced) |
+| **Renderer** | System WebView (Edge WebView2 / WebKitGTK / WKWebView) | Blood Native GPU (`pkg/ui` — **zero Chromium**) |
+| **UI RAM** | `~255–275 MB` idle (Windows WebView2 floor) | **`~15–45 MB` WS idle** (`~95–140 MB` active) |
+| **Code Editor** | Syntax-highlighted multiline editor, `Tab` autocomplete, Find & Replace (`Ctrl+F`) | Lightweight monospace editor (`FACE_MONO`) with multi-line `.ipynb` display |
+| **Data Wrangler** | Full interactive inline grid, SVG mini-histograms, `Drop NA`, `Fill NA`, `Dedup`, `Summary`, `Export CSV` | Native GPU bordered grid, **8-bin column mini-histograms**, `Drop NA`, `Fill NA`, `Dedup`, `Summary`, `Export CSV`, cached CSV pagination |
+| **Kernel Execution** | Persistent `ipykernel` / ZeroMQ session (all variables stay live) | Fast single-shot `Run All` + shared notebook context (`cwd` auto-synced) |
 | **Rich HTML/JS Plots** | Full support (Matplotlib PNG lightbox, Plotly, Altair, PyGWalker) | Text / DataFrame / traceback focused |
 | **Best For** | Full ML/visualization workflows with interactive HTML/JS plots | Low-RAM laptops, fast notebook inspection, editing, and data wrangling |
 
 ## How to Use
 
-- **Open notebooks:** Run `bloody jupyter` (or `bloody jupyter lite`) from your project folder — the left `FILES` sidebar automatically loads all `.ipynb`, `.py`, `.csv`, and `.sql` files and subfolders.
-- **Run cells:** Click the `In [ ]:` gutter, press **Run / Run All**, or use `Shift+Enter` in Normal mode.
-- **Data Wrangler:** Evaluate any Pandas DataFrame expression (e.g., `df`) to inspect the table inline. Use **Drop NA**, **Fill NA** (numeric median), **Dedup**, **Summary** (`describe()`), live row filtering, **Export CSV**, and **Prev / Next** pagination.
-- **SQL Cells (Normal mode):** Click `+ SQL` or switch a cell to SQL to query in-memory DataFrames directly with DuckDB or SQLite.
-- **Variables Drawer:** Click **Vars** (or press `Ctrl+Shift+V` in Normal mode) to inspect active variables, types, shapes, and memory footprint.
-- **AI Assistant (BYOK):** Click the AI icon on the left rail, pick a provider (OpenAI, OpenRouter, or Gemini), paste your API key, and ask questions about your notebook.
-- **Themes & Settings:** Open Settings (`Ctrl+,` in Normal mode, or `S` on the left rail in Lite) to switch between `Modest Light`, `Blood Red`, `Creme & Choc`, `Vibe Coded`, or a custom 5-color theme (Normal mode).
+- **Open notebooks:** Run `bloody jupyter` (or `bloody jupyter lite`) from your project folder — the left **FILES** sidebar automatically loads all `.ipynb`, `.py`, `.csv`, and `.sql` files and subfolders.
+- **Run cells:** Click the `In [ ]:` gutter, press **`Run`** / **`Run All`**, or use **`Shift+Enter`** in Normal mode.
+- **Data Wrangler:** Evaluate any Pandas DataFrame expression (e.g., `df`) to inspect the table inline. Use **`Drop NA`**, **`Fill NA`** (numeric median), **`Dedup`**, **`Summary`** (`describe()`), live row filtering, **`Export CSV`**, and **`Prev` / `Next`** pagination.
+- **SQL Cells (Normal mode):** Click **`+ SQL`** or switch a cell to `SQL` to query in-memory DataFrames directly with DuckDB or SQLite.
+- **Variables Drawer:** Click **`Vars`** (or press **`Ctrl+Shift+V`** in Normal mode) to inspect active variables, types, shapes, and memory footprint.
+- **AI Assistant (BYOK):** Click the **AI** icon on the left rail, pick a provider (**OpenAI**, **OpenRouter**, or **Gemini**), paste your API key, and ask questions about your notebook.
+- **Themes & Settings:** Open **`Settings`** (`Ctrl+,` in Normal mode, or `S` on the left rail in Lite) to switch between **Modest Light**, **Blood Red**, **Creme & Choc**, **Vibe Coded**, or a custom 5-color theme (Normal mode).
 - **Useful Shortcuts (Normal mode):**
   - `Shift+Enter` — Run cell & advance
   - `Ctrl+Shift+P` — Fuzzy Command Palette
@@ -90,7 +90,7 @@ python scripts/build_wheel.py
    - Environment name: `pypi`
 2. Tag and push a release version:
    ```bash
-   git tag v0.2.2
+   git tag v0.3.0
    git push --tags
    ```
 3. GitHub Actions (`.github/workflows/release.yml`) will build and smoke-test wheels for `ubuntu-latest` (`x86_64`), `ubuntu-24.04-arm` (`aarch64`), `macos-15` (`arm64`), and `windows-latest` (`x64`), build the source distribution, and publish everything to PyPI automatically.

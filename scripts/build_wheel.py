@@ -338,12 +338,16 @@ def main() -> int:
     else:
         prepare_unix_native_libs()
 
-    # 1. Compile and link the native Blood binary in release mode.
+    # 1. Compile and link the native Blood binaries in release mode.
     out_bin = ROOT / exe_name
     blood_bin = shutil.which("blood") or "blood"
     run([blood_bin, "build", "bloody_jupyter.main", "--release", "-o", str(out_bin)], env=build_env)
 
-    # 2. Stage binary and runtime DLLs into python/bloody_jupyter/bin/.
+    lite_name = "bloody-lite.exe" if is_windows else "bloody-lite"
+    lite_bin = ROOT / lite_name
+    run([blood_bin, "build", "bloody_jupyter.native_ui.main", "--release", "-o", str(lite_bin)], env=build_env)
+
+    # 2. Stage binaries and runtime DLLs into python/bloody_jupyter/bin/.
     BIN_DIR.mkdir(parents=True, exist_ok=True)
     built = locate_built_binary(is_windows)
     dest = BIN_DIR / exe_name
@@ -352,6 +356,14 @@ def main() -> int:
         mode = dest.stat().st_mode
         dest.chmod(mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH | 0o755)
     print(f"Staged binary: {dest} ({dest.stat().st_size} bytes)", flush=True)
+
+    if lite_bin.is_file():
+        lite_dest = BIN_DIR / lite_name
+        shutil.copy2(lite_bin, lite_dest)
+        if not is_windows:
+            lmode = lite_dest.stat().st_mode
+            lite_dest.chmod(lmode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH | 0o755)
+        print(f"Staged lite:   {lite_dest} ({lite_dest.stat().st_size} bytes)", flush=True)
 
     for dll in runtime_dlls:
         dll_dest = BIN_DIR / dll.name
