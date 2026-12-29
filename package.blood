@@ -1,6 +1,6 @@
 Package {
     name: "bloody_jupyter"
-    version: "0.3.3"
+    version: "0.3.4"
     entry: "bloody_jupyter.main"
     src: "src"
     windows: Windows {

@@ -876,7 +876,7 @@ fn draw(s: LiteState, mut v: ui.View<Msg>) {
                         v.button_styled("set_t2", "Creme & Choc", if s.theme == 2u8 { st_run } else { st_btn }, Msg.SetTheme(2u8))
                         v.button_styled("set_t3", "Vibe Coded", if s.theme == 3u8 { st_run } else { st_btn }, Msg.SetTheme(3u8))
                         v.spacer("set_sp", .Fixed(1.0), .Fixed(8.0))
-                        v.label_styled("Version: v0.3.3", st_muted)
+                        v.label_styled("Version: v0.3.4", st_muted)
                         v.label_styled("Mode: Zero-Chromium GPU", st_muted)
                         v.button_styled("set_cloud", "Remote Cloud...", st_btn, Msg.CloudModalToggle(true))
                     }
