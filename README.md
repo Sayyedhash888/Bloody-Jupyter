@@ -17,10 +17,10 @@ Native GPU Data Wrangler with exact full-dataset profiling (`20,640 × 10 · 207
 
 ![Lite Mode Pro Data Wrangler](assets/screenshots/lite-data-wrangler.png)
 
-### Task Manager Footprint — `Bloody` vs. `Bloody Lite`
-Measured live on Windows with the same notebook workspace open: `Bloody` (WebView2/Chromium) vs. `Bloody Lite` (Zero-Chromium Native GPU sitting at **`19.5 MB`**).
+### Task Manager Footprint at Idle — `Bloody` vs. `Bloody Lite`
+Measured live at idle on Windows: **`Bloody` Normal** (WebView2/Chromium) sits at **`0%` CPU / `47.6 MB`** (`Bloody` host: `1.5 MB`, `WebView2`: `8.6 MB`), while **`Bloody Lite`** (Zero-Chromium Native GPU) sits at **`0%` CPU / `1.9 MB` RAM**!
 
-![Task Manager RAM Comparison](assets/screenshots/task-manager-ram.png)
+![Task Manager Idle CPU and RAM Comparison](assets/screenshots/task-manager-ram.png)
 
 ## Architecture & Workflows
 
