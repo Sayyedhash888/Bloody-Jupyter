@@ -1,150 +1,117 @@
 # Bloody Jupyter (`bloody-jupyter`)
 
-Ultra-lightweight, native desktop Jupyter notebook client written in the **Blood** programming language (`anomalyco/blood`). Speaks the real **Jupyter Wire Protocol (ZeroMQ)** with zero HTTP server, zero `localhost` ports, zero Electron, and a **Zero-Chromium Lite mode**.
+> **Status:** Early-stage **Alpha** (`v0.3.3`). Expect rough edges while the dual-backend architecture and remote protocol mature.
+
+A lightweight desktop Jupyter notebook client built as a **hybrid of Blood (`anomalyco/blood`), Python, and native OS rendering**:
+- **Normal Mode (`bloody jupyter`)** — Native Blood desktop host + system WebView (Edge WebView2 / WebKitGTK / WKWebView) + persistent ZeroMQ `ipykernel` session. **No Jupyter HTTP server** (ZeroMQ binds local IPC/TCP kernel sockets as required by the Jupyter Wire Protocol).
+- **Lite Mode (`bloody jupyter lite`)** — Zero-Chromium native GPU client (`pkg/ui`) backed by a Python worker for low-RAM inspection, editing, and tabular data wrangling.
+- **Remote Hosting (`BJRP v1`)** — Headless `host` / `lite host` server and `cloud` / `lite cloud` client with automatic SSH tunneling (`ssh -N -L`).
 
 - **Repository:** <https://github.com/Sayyedhash888/Bloody-Jupyter>
 - **PyPI:** <https://pypi.org/project/bloody-jupyter/>
 
 ## Screenshots
 
-### Normal Mode — Pro Data Wrangler (`bloody jupyter`)
-Auto-opens on DataFrame outputs with `Grid` / `Stats` / `Corr` / `Code` views, SVG mini-histograms, sortable column headers, full-dataset null counts, `Nulls Only`, `Drop NA`, `Fill NA`, `Dedup`, `Trim`, `One-Hot`, `Scale 0-1`, `NaN` highlighting, click-to-copy cells, and `Export CSV`.
+### Normal Mode — Pro Data Workbench (`bloody jupyter`)
+Opens `.csv`, `.tsv`, `.parquet`, `.xlsx`, `.json` files directly into a dedicated Data File Tab (and auto-opens on DataFrame outputs) with **`Grid`**, **`Transpose`**, **`Stats`**, **`Corr`**, **`Charts`** (full-dataset interactive SVG Scatter, Histogram+KDE, Box Plot, Bar, Line, 2D Hexbin with `OLS R²` & hue legend), **`Compare`** (dual `Baseline` / `Target` dropdowns, `⇄ Swap`, KPI delta strip, Schema Diff, overlaid histograms, Row & Cell Diffs), and **`Code`** (`Insert & Run Below`).
 
 ![Normal Mode Pro Data Wrangler](assets/screenshots/normal-data-wrangler.png)
 
-### Lite Mode — Zero-Chromium Pro Data Wrangler (`bloody jupyter lite`)
-Native GPU Data Wrangler with exact full-dataset profiling (`20,640 × 10 · 207 nulls · 0 dup · 1.73 MB`), 8-bin mini-histograms, sortable headers, numeric filters (`>5`, `<100`), column & row pagination, and one-click transforms.
+### Lite Mode — Zero-Chromium Native GPU (`bloody jupyter lite`)
+Native GPU Data Wrangler with full-dataset profiling (`20,640 × 10 · 207 nulls · 0 dup · 1.73 MB`), 8-bin mini-histograms, sortable headers, numeric/SQL filters, `Drop NA`, `Fill NA`, `Dedup`, `Trim`, `One-Hot`, `Scale 0-1`, `Nulls Only`, `Insert Code`, and row/column pagination.
 
 ![Lite Mode Pro Data Wrangler](assets/screenshots/lite-data-wrangler.png)
 
-### Task Manager Footprint at Idle — `Bloody` vs. `Bloody Lite`
-Measured live at idle on Windows: **`Bloody` Normal** (WebView2/Chromium) sits at **`0%` CPU / `47.6 MB`** (`Bloody` host: `1.5 MB`, `WebView2`: `8.6 MB`), while **`Bloody Lite`** (Zero-Chromium Native GPU) sits at **`0%` CPU / `1.9 MB` RAM**!
+### Measured Idle Footprint — Windows Task Manager (`v0.3.3`)
+Captured live on Windows 11 Task Manager (**Processes** tab, Working Set) with both windows open and idle (no cells executing, no active notebook kernel load):
+- **`Bloody` Normal (`Bloody (2)` group):** **`0%` CPU**, **`47.6 MB`** total UI group Working Set (expanded visible rows show `Bloody` host at `1.5 MB` and `WebView2` main process at `8.6 MB`; the remaining ~`37.5 MB` consists of WebView2 utility/GPU helper child processes grouped under the parent total by Windows Task Manager).
+- **`Bloody Lite` (`Bloody`):** **`0%` CPU**, **`1.9 MB`** UI Working Set (after Windows `EmptyWorkingSet` trim on startup; active data loading/execution increases RAM based on your Python worker and dataset size).
 
 ![Task Manager Idle CPU and RAM Comparison](assets/screenshots/task-manager-ram.png)
 
-## Architecture & Workflows
+> **Methodology & Scope:** These are single-machine Windows 11 Task Manager snapshots of the **idle UI process group only**—they do **not** include an active `ipykernel` Python process loading large datasets. Under **working load** (multiple WebView2 tabs, large DataFrames, or interactive plots), Normal mode typically uses `~255–275 MB` for the UI process tree, while Lite typically uses `~5–65 MB` for its UI process. Because memory accounting differs across browsers and operating systems, no unverified third-party comparison numbers are included here.
 
-### 1. System Architecture
-
-```mermaid
-flowchart LR
-    CLI["bloody CLI (Python)"] -->|"bloody jupyter"| Normal["Bloody (Native Host + System WebView)"]
-    CLI -->|"bloody jupyter lite"| Lite["Bloody Lite (Blood Native GPU / pkg/ui)"]
-
-    Normal -->|"ZeroMQ / Pipe RPC"| Kernel["Persistent ipykernel Session"]
-    Normal -->|"In-Browser Storage"| LS["localStorage (Themes & BYOK Keys)"]
-
-    Lite -->|"Non-Blocking Spawn"| Worker["Detached pythonw Worker (MPLBACKEND=Agg)"]
-    Lite -->|"Persistent Config"| CFG["~/.bloody-jupyter/config.json"]
-
-    Kernel --> DW["Auto-Open Pro Data Wrangler"]
-    Worker --> DW
-    DW --> Views["Grid / Stats / Corr / Code / Export CSV"]
-```
-
-### 2. Lite Non-Blocking Execution Flow
-
-```mermaid
-sequenceDiagram
-    participant UI as Bloody Lite UI Thread
-    participant W as pythonw Worker (CREATE_NO_WINDOW)
-    participant FS as Temp Files (.out / .done)
-
-    UI->>W: spawn_bg_python(script, args, seq)
-    Note over UI: Returns immediately (UI never freezes)
-    W->>W: Set MPLBACKEND=Agg & run cells
-    W->>W: Save any Matplotlib figures to temp PNG
-    W->>FS: Write result to bloody_job_<seq>.out
-    W->>FS: Write exit code to bloody_job_<seq>.done
-    loop Every 120ms (PollJob)
-        UI->>FS: std.sys.Fs.exists(.done)
-    end
-    FS-->>UI: .done detected
-    UI->>FS: Read .out & cleanup temp files
-    Note over UI: Auto-open Data Wrangler if output is DataFrame
-```
-
-### 3. Pro Data Wrangler Transform Pipeline
-
-```mermaid
-flowchart TD
-    DF["Raw DataFrame (cell output)"] --> Trim["Trim Whitespace"]
-    Trim --> NA["Drop NA / Fill NA (median + mode)"]
-    NA --> Dedup["Dedup Rows"]
-    Dedup --> Nulls["Nulls Only Filter"]
-    Nulls --> Filter["Text or Numeric Filter (>5, <=100)"]
-    Filter --> Sort["Sort Column (ASC / DESC)"]
-    Sort --> Grid["Grid View + Mini-Histograms"]
-    Sort --> Stats["Stats View (describe)"]
-    Sort --> Corr["Corr View (Pearson r)"]
-    Sort --> Code["Code View (Pandas pipeline)"]
-    Sort --> CSV["Export CSV"]
-```
-
-### 4. Idle RAM Footprint Comparison (MB, Windows)
+## Memory Footprint Summary (Own Measured Ranges, Windows 11)
 
 ```mermaid
 xychart-beta
-    title "Idle UI Memory Footprint (Lower is Better)"
-    x-axis ["Bloody Lite (GPU)", "Bloody Normal (WebView2)", "Electron / JupyterLab"]
-    y-axis "RAM (MB)" 0 --> 600
-    bar [20, 231, 450]
+    title "Bloody Normal vs. Bloody Lite — Measured UI Working Set (MB, Windows 11)"
+    x-axis ["Lite (Idle, trimmed)", "Normal (Idle, grouped)", "Lite (Working UI, max)", "Normal (Working UI, typical)"]
+    y-axis "Working Set (MB)" 0 --> 300
+    bar [2, 48, 65, 275]
 ```
 
-## Quickstart (End Users)
+*Values shown are rounded from single-machine Windows Task Manager observations (UI processes only; Python kernel/worker memory depends on your imports and DataFrames).*
 
-```bash
-# With pip
-pip install bloody-jupyter
+## Architecture & Workflows
 
-# Or with uv
-uv tool install bloody-jupyter
+### 1. Dual-Backend Architecture
 
-# Launch Normal (WebView2 / WebKitGTK / WKWebView)
-bloody jupyter
-bloody jupyter path/to/notebook.ipynb
-bloody jupyter --kernel python3 --clean-save
+```mermaid
+flowchart LR
+    CLI["bloody CLI (Python)"] -->|"bloody jupyter"| Normal["Normal Mode (Blood Host + System WebView)"]
+    CLI -->|"bloody jupyter lite"| Lite["Lite Mode (Blood Native GPU / pkg/ui)"]
+    CLI -->|"host / lite host"| Host["Headless BJRP v1 TCP Daemon"]
+    CLI -->|"cloud / lite cloud"| Tunnel["SSH Tunnel (ssh -N -L) / Direct TCP"]
 
-# Launch Lite (Zero-Chromium Native GPU)
-bloody jupyter lite
+    Normal -->|"ZeroMQ (local IPC/TCP)"| Kernel["Persistent ipykernel Session (pandas)"]
+    Lite -->|"Local IPC (Named Pipe / Unix Socket)"| Worker["Python Worker (lite_worker.py)"]
+    Tunnel -->|"BJRP v1 (8-byte frame)"| Host
+    Host -->|"Optional [lite-host] extra"| V3["Data Wrangler v3 (duckdb+polars / pandas fallback)"]
+
+    Kernel --> DW1["Normal Data Workbench"]
+    Worker --> DW2["Lite Data Wrangler"]
 ```
 
-Installing `bloody-jupyter` automatically pulls in `ipykernel>=6.20` and `pandas>=2.0` so a clean virtual environment works out of the box with the Data Wrangler, Variable Inspector (`Ctrl+Shift+V`), Command Palette (`Ctrl+Shift+P`), and IPython magics (`%bloody_mem`, `%bloody_wrangle <var>`).
-
-## Normal vs. Lite
-
-Both modes share the same Bloody Jupyter workspace layout, themes (`Modest Light`, `Blood Red`, `Creme & Choc`, `Vibe Coded`), file browser, multi-tab bar, Variables drawer, AI assistant (BYOK), and interactive Data Wrangler.
+### 2. Normal Mode vs. Lite Mode
 
 | Feature | Normal (`bloody jupyter`) | Lite (`bloody jupyter lite`) |
 |---|---|---|
-| **Renderer** | System WebView (Edge WebView2 / WebKitGTK / WKWebView) | Blood Native GPU (`pkg/ui` — **zero Chromium**) |
-| **UI RAM** | `~255–275 MB` idle (Windows WebView2 floor) | **`~5–65 MB` WS idle** (auto Working Set trim, zero Chromium) |
-| **Code Editor** | Syntax-highlighted multiline editor, `Tab` autocomplete, Find & Replace (`Ctrl+F`) | Multiline line-by-line editor (`Enter`, `Shift+Enter`, `Ctrl+Enter`, `Alt+Enter`, `Up`/`Down`, `Backspace`), `Tab` autocomplete |
-| **Data Wrangler** | **Auto-open** Pro Data Wrangler (`Grid` / `Stats` / `Corr` / `Code`), live Pearson correlation heatmap, `Drop NA`, `Fill NA`, `Dedup`, `Trim`, `One-Hot`, `Scale 0-1`, `NaN` highlight, click-to-copy, `Export CSV` | **Auto-open** Pro Data Wrangler (`Grid` / `Stats` / `Corr` / `Code`), 8-bin mini-histograms, sortable headers, `Drop NA`, `Fill NA`, `Dedup`, `Trim`, `Nulls Only`, `Reset`, numeric filters (`>5`), column & row pagination, `Export CSV` |
-| **Kernel Execution** | Persistent `ipykernel` / ZeroMQ session (all variables stay live) | Non-blocking background `pythonw` worker (zero console flash, `Stop` button, auto temp cleanup, `MPLBACKEND=Agg`) |
-| **Storage & Files** | `localStorage` preferences & BYOK API keys, full file browser | Persistent `~/.bloody-jupyter/config.json` (theme, AI provider, API key, custom URL/model), file manager (`+F`, `+D`, `C`, `P`, `E`, `Del?` confirm) |
-| **Rich HTML/JS Plots** | Full support (Matplotlib PNG lightbox, Plotly, Altair, PyGWalker) | Text / DataFrame / traceback focused |
-| **Best For** | Full ML/visualization workflows with interactive HTML/JS plots | Low-RAM laptops, fast notebook inspection, editing, and data wrangling |
+| **Renderer** | System WebView (Edge WebView2 / WebKitGTK / WKWebView) | Blood Native GPU (`pkg/ui` — zero Chromium) |
+| **Idle UI RAM (Windows 11, Task Manager)** | `47.6 MB` grouped (`Bloody` host `1.5 MB` + WebView2 children) | **`1.9 MB`** (trimmed Working Set) |
+| **Working UI RAM (typical active use)** | `~255–275 MB` | **`~5–65 MB`** |
+| **Idle CPU (Windows 11)** | `0%` | `0%` (adaptive event-driven sleep guard) |
+| **Kernel Semantics** | **Full persistent `ipykernel` / ZeroMQ session** (state, imports, `%magics`, rich MIME outputs) | Lightweight Python worker (`lite_worker.py` persistent pipe/socket daemon; fallback temp-file jobs) |
+| **Data Tab & Wrangler** | Direct tabular open (`.csv`, `.tsv`, `.parquet`, `.xlsx`, `.json`), `Grid`, `Transpose`, `Stats`, `Corr`, full-dataset `Charts`, dual-dropdown `Compare`, `Cols` pin/hide, inline cell edit, `+ Derive Col`, Pipeline Steps Bar, `Code` (`Insert & Run Below`) | Direct `[T]` tabular open, `Grid` (sticky `#`, `NULL` pills, clickable cell copy), `Stats`, `Corr`, `Code` (`Insert Code`), `Drop NA`, `Fill NA`, `Dedup`, `Trim`, `One-Hot`, `Scale 0-1`, `Nulls Only`, pagination |
+| **Rich HTML / JS Outputs** | Full support (Matplotlib PNG lightbox, Plotly, Altair, PyGWalker) | Text / DataFrame / traceback / plot lightbox metadata |
+| **Remote Mode** | `host` / `cloud` (`BJRP v1`) | `lite host` / `lite cloud` (`BJRP v1`, optional `[lite-host]` extra) |
+| **Known Limitations** | Requires system WebView runtime (WebView2 / WebKitGTK / WKWebView) | **Not a full Jupyter replacement:** no interactive JS ipywidgets, no step-through debugger, no embedded HTML/JS plotting libraries |
 
-## How to Use
+## Quickstart
 
-- **Open notebooks:** Run `bloody jupyter` (or `bloody jupyter lite`) from your project folder — the left **FILES** sidebar automatically loads all `.ipynb`, `.py`, `.csv`, and `.sql` files and subfolders.
-- **Run cells:** Click the `In [ ]:` gutter, press **`Run`** / **`Run All`**, or use **`Shift+Enter`** in Normal mode.
-- **Data Wrangler:** Evaluate any Pandas DataFrame expression (e.g., `df`) to inspect the table inline. Use **`Drop NA`**, **`Fill NA`** (numeric median), **`Dedup`**, **`Summary`** (`describe()`), live row filtering, **`Export CSV`**, and **`Prev` / `Next`** pagination.
-- **SQL Cells (Normal mode):** Click **`+ SQL`** or switch a cell to `SQL` to query in-memory DataFrames directly with DuckDB or SQLite.
-- **Variables Drawer:** Click **`Vars`** (or press **`Ctrl+Shift+V`** in Normal mode) to inspect active variables, types, shapes, and memory footprint.
-- **AI Assistant (BYOK):** Click the **AI** icon on the left rail, pick a provider (**OpenAI**, **OpenRouter**, or **Gemini**), paste your API key, and ask questions about your notebook.
-- **Themes & Settings:** Open **`Settings`** (`Ctrl+,` in Normal mode, or `S` on the left rail in Lite) to switch between **Modest Light**, **Blood Red**, **Creme & Choc**, **Vibe Coded**, or a custom 5-color theme (Normal mode).
-- **Useful Shortcuts (Normal mode):**
-  - `Shift+Enter` — Run cell & advance
-  - `Ctrl+Shift+P` — Fuzzy Command Palette
-  - `Ctrl+Shift+V` — Toggle Variables Inspector
-  - `Ctrl+F` — Find & Replace across cells
-  - `A` / `B` — Insert cell above / below (Command mode)
-  - `Z` / `C` / `X` / `V` — Undo delete / Copy / Cut / Paste cells (Command mode)
-  - `F11` — Toggle fullscreen
+```bash
+# Base install (lean dependencies: ipykernel>=6.20, pandas>=2.0)
+pip install bloody-jupyter
 
-### System Runtime Dependencies
+# Optional extras for `bloody jupyter lite host` (polars, duckdb, pyarrow)
+pip install "bloody-jupyter[lite-host]"
+
+# Normal Mode (full ipykernel + WebView workbench)
+bloody jupyter
+bloody jupyter path/to/notebook.ipynb
+bloody jupyter path/to/data.csv
+
+# Lite Mode (Zero-Chromium Native GPU)
+bloody jupyter lite
+
+# Remote VM Hosting (BJRP v1)
+bloody jupyter lite host --bind 127.0.0.1 --port 8942
+bloody jupyter lite cloud user@vm-host --token bj_<token>
+```
+
+## Security & Privacy
+
+Please review these details before using Bloody Jupyter with sensitive credentials or remote hosts:
+
+- **AI Assistant (BYOK) Keys:** API keys you enter are stored in **plaintext** in WebView `localStorage` (Normal mode) or `~/.bloody-jupyter/config.json` (Lite mode). Treat these files as sensitive, use scoped/low-quota keys, or point to a local endpoint such as Ollama.
+- **Data Sent to AI Providers:** Notebook/cell text leaves your machine **only** when you explicitly submit a prompt in the AI Assistant panel, and is sent directly to the provider URL you configured.
+- **Remote Hosting (`BJRP v1`):**
+  - Default bind address is `127.0.0.1:8942` (loopback only).
+  - Sessions require a random `bj_<32-hex>` token verified in constant time (`std.crypto.ct_eq` / `hmac.compare_digest`).
+  - File operations are scoped to the host workspace root and reject path-traversal escapes (`..`, absolute paths).
+  - **Traffic over `--direct` TCP is unencrypted.** Always prefer the default automatic **SSH tunnel** (`bloody jupyter [lite] cloud user@host --token bj_...`) for remote machines.
+
+## System Runtime Dependencies
 
 | OS | Requirements |
 |---|---|
@@ -157,31 +124,31 @@ Both modes share the same Bloody Jupyter workspace layout, themes (`Modest Light
 ## Developing Locally
 
 ```bash
-# Blood checks & VM tests
+# Static check & Blood VM tests
 blood check
 blood test --engine vm
 
-# Install companion Python package in editable mode
-pip install -e .
+# Python unit & integration tests
+python -m unittest discover -s tests -v
 
-# Build a platform-tagged native wheel for your host OS
+# Editable install (base vs. optional lite-host extras)
+pip install -e .
+pip install -e ".[lite-host]"
+
+# Build platform-tagged native wheel
 python scripts/build_wheel.py
 ```
 
 ## Maintainer Release Steps (PyPI Trusted Publishing)
 
-1. Once on [pypi.org](https://pypi.org/manage/account/publishing/), add a **Trusted Publisher** for:
-   - Owner: `Sayyedhash888`
-   - Repository: `Bloody-Jupyter`
-   - Workflow file: `release.yml`
-   - Environment name: `pypi`
-2. Tag and push a release version:
+1. Configure a Trusted Publisher on [pypi.org](https://pypi.org/manage/account/publishing/) for `Sayyedhash888/Bloody-Jupyter`, workflow `release.yml`, environment `pypi`.
+2. Tag and push a release:
    ```bash
-   git tag v0.3.1
+   git tag v0.3.3
    git push --tags
    ```
-3. GitHub Actions (`.github/workflows/release.yml`) will build and smoke-test wheels for `ubuntu-latest` (`x86_64`), `ubuntu-24.04-arm` (`aarch64`), `macos-15` (`arm64`), and `windows-latest` (`x64`), build the source distribution, and publish everything to PyPI automatically.
+3. GitHub Actions (`.github/workflows/release.yml`) builds and smoke-tests wheels for `ubuntu-latest` (`x86_64`), `ubuntu-24.04-arm` (`aarch64`), `macos-15` (`arm64`), and `windows-latest` (`x64`), builds the source distribution, and publishes to PyPI.
 
 ## License
 
-MIT — see [LICENSE](LICENSE) for details.
+MIT — see [LICENSE](LICENSE) for full text.
