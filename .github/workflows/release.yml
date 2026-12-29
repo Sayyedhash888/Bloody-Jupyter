@@ -135,6 +135,9 @@ jobs:
           fi
           "$BIN_PATH" --version
 
+      - name: Fetch Blood package dependencies
+        run: blood pkg fetch
+
       - name: Build platform-tagged wheel
         env:
           BLOODY_WHEEL_PLATFORM_TAG: ${{ matrix.platform_tag }}
