@@ -94,6 +94,7 @@ pub enum Msg {
     CloudConnect,
     CloudDisconnect,
     WrangleSelectCell(u64, u64),
+    DebugSelected,
     PollJob,
     NoOp,
 }
@@ -908,6 +909,7 @@ fn draw(s: LiteState, mut v: ui.View<Msg>) {
                     v.button_styled("t_sql", "+ SQL", st_btn, Msg.AddCell("sql"))
                     v.button_styled("t_run", "Run", st_run, Msg.RunSelected)
                     v.button_styled("t_runall", "Run All", st_btn, Msg.RunAll)
+                    v.button_styled("t_dbg", "Debug", st_btn, Msg.DebugSelected)
                     v.button_styled("t_clear", "Clear", st_btn, Msg.ClearOutputs)
                     v.button_styled("t_rst", "Restart", st_btn, Msg.RestartKernel)
                     if s.job_active {
@@ -2719,6 +2721,30 @@ fn handle_msg(mut s: LiteState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
                 clipboard_write(val)
             }
         },
+        Msg.DebugSelected => {
+            let idx = s.tabs[ti].selected
+            if idx < s.tabs[ti].cells.len() {
+                let target = s.tabs[ti].cells[idx].source.clone()
+                let py = "import sys\ncode = sys.argv[1]\nsteps = []\ndef _tr(frame, ev, arg):\n  if ev == 'line' and frame.f_code.co_filename == '<bj_dbg>':\n    loc = ', '.join(f'{k}={repr(v)[:24]}' for k,v in list(frame.f_locals.items())[:6] if not k.startswith('_'))\n    steps.append(f'L{frame.f_lineno}: {loc}')\n  return _tr\nsys.settrace(_tr)\ntry:\n  exec(compile(code, '<bj_dbg>', 'exec'), {'__name__': '__main__'})\nexcept Exception as e:\n  steps.append(f'ERR: {type(e).__name__}: {e}')\nfinally:\n  sys.settrace(None)\nprint('\\n'.join(steps[:60]) if steps else '(no lines traced)')\n"
+                let cmd = std.sys.command("python")
+                cmd.args.push("-c")
+                cmd.args.push(py)
+                cmd.args.push(target)
+                let trace_out = try {
+                    let out = std.sys.Process.run(cmd)?
+                    out.stdout.trim()
+                } catch {
+                    _ => "Debug trace failed",
+                }
+                let old = s.tabs[ti].cells[idx].clone()
+                s.tabs[ti].cells[idx] = NativeCell {
+                    output: "[Trace]\n$trace_out",
+                    is_error: false,
+                    ..old
+                }
+                s.status = "Trace complete"
+            }
+        },
         Msg.NoOp => {},
     }
 }
@@ -2807,6 +2833,7 @@ pub fn main() -> u8 {
         r.set_idle_wait_ms(60_000u64)
         let opened = false
         let idle_spins: u64 = 0u64
+        let idle_draws: u64 = 0u64
         while !r.should_exit() {
             r.sh.clear()
             r.sh.window(ui.app.MAIN, "Bloody Jupyter (Zero-Chromium)", 1280.0, 800.0)
@@ -2828,17 +2855,16 @@ pub fn main() -> u8 {
                         }
                         if state.has_active_jobs || state.job_active {
                             idle_spins = 0u64
+                            idle_draws = 0u64
                             r.set_idle_wait_ms(120u64)
                         } else if state.needs_redraw {
                             idle_spins = 0u64
+                            idle_draws = 0u64
                             r.set_idle_wait_ms(0u64)
                         } else {
                             idle_spins = idle_spins + 1u64
                             r.set_idle_wait_ms(if !state.command_mode { 500u64 } else { 60_000u64 })
-                            // Adaptive idle backoff: if pkg/ui wakes repeatedly with zero messages
-                            // and zero active jobs (e.g. focused D3D12 waitable swapchain frame event),
-                            // sleep briefly so idle CPU stays near 0% without hurting active input.
-                            if idle_spins >= 3u64 {
+                            if idle_spins >= 2u64 {
                                 std.time.sleep(std.time.millis(32i64))
                             }
                         }
@@ -2848,6 +2874,14 @@ pub fn main() -> u8 {
                         pump = r.poll_and_begin_route()
                     }
                     .Draw { slot } => {
+                        if !state.needs_redraw && !state.has_active_jobs && !state.job_active {
+                            idle_draws = idle_draws + 1u64
+                            if idle_draws >= 3u64 {
+                                std.time.sleep(std.time.millis(48i64))
+                            }
+                        } else {
+                            idle_draws = 0u64
+                        }
                         let leased = r.take_slot(slot)
                         if move leased is .Some(lw) {
                             defer r.restore_slot(slot, move lw)
@@ -2858,12 +2892,14 @@ pub fn main() -> u8 {
                     .On { slot, msg } => {
                         let sink = r.begin_on_any(slot)
                         idle_spins = 0u64
+                        idle_draws = 0u64
                         state.needs_redraw = true
                         handle_msg(mut state, move msg, mut sink)
                         pump = r.end_on_any(slot, move sink)
                     }
                     .ShellChange { .. } => {
                         idle_spins = 0u64
+                        idle_draws = 0u64
                         pump = .Done
                     }
                 }

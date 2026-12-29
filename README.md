@@ -105,10 +105,10 @@ flowchart TD
 | **Idle UI RAM (Windows 11)** | Varies by browser & open extensions *(not benchmarked here)* | **`47.6 MB`** grouped UI Working Set *(screenshot above)* | **`1.9 MB`** trimmed UI Working Set *(screenshot above)* |
 | **Working UI RAM (typical)** | Varies by browser, tabs, & open widgets *(not benchmarked here)* | `~255–275 MB` UI process tree | **`~5–65 MB`** UI process |
 | **Built-in Data Wrangler** | Requires extensions (e.g. Data Wrangler / dtale) | **Built in** (`Grid`, `Transpose`, `Stats`, `Corr`, `Charts`, `Compare`, `Code`) | **Built in** (`Grid`, `Stats`, `Corr`, `Code`, transforms) |
-| **Full Kernel Semantics** | **Full** (`ipykernel`, ipywidgets, debugger, JS outputs) | **Full** (`ipykernel`, ZeroMQ, `%magics`, HTML/JS plots) | **Partial** (persistent worker; no JS ipywidgets or debugger) |
+| **Full Kernel Semantics** | **Full** (`ipykernel`, ipywidgets, debugger, JS outputs) | **Real `ipykernel`:** persistent state, `%magics`, executable `<script>` / `application/javascript` outputs, `comm_open`/`comm_msg`/`comm_close` basic `ipywidgets` bridge, and `debug_inspect` line-trace RPC | **Lightweight GPU:** persistent pipe/socket worker (`lite_worker.py`), `%%sql` cells, `Debug` line-trace inspector, `0%` idle CPU *(no JS ipywidgets)* |
 | **Remote VM Hosting** | Jupyter Server over HTTP/HTTPS + SSH port forward | `bloody jupyter host` / `cloud` (`BJRP v1` + auto SSH tunnel) | `bloody jupyter lite host` / `cloud` (`BJRP v1` + optional `[lite-host]`) |
 
-### 2. Normal Mode vs. Lite Mode
+### 5. Normal Mode vs. Lite Mode
 
 | Feature | Normal (`bloody jupyter`) | Lite (`bloody jupyter lite`) |
 |---|---|---|
@@ -118,7 +118,7 @@ flowchart TD
 | **Idle CPU (Windows 11)** | `0%` | `0%` (adaptive event-driven sleep guard) |
 | **Kernel Semantics** | **Full persistent `ipykernel` / ZeroMQ session** (state, imports, `%magics`, rich MIME outputs) | Lightweight Python worker (`lite_worker.py` persistent pipe/socket daemon; fallback temp-file jobs) |
 | **Data Tab & Wrangler** | Direct tabular open (`.csv`, `.tsv`, `.parquet`, `.xlsx`, `.json`), `Grid`, `Transpose`, `Stats`, `Corr`, full-dataset `Charts`, dual-dropdown `Compare`, `Cols` pin/hide, inline cell edit, `+ Derive Col`, Pipeline Steps Bar, `Code` (`Insert & Run Below`) | Direct `[T]` tabular open, `Grid` (sticky `#`, `NULL` pills, clickable cell copy), `Stats`, `Corr`, `Code` (`Insert Code`), `Drop NA`, `Fill NA`, `Dedup`, `Trim`, `One-Hot`, `Scale 0-1`, `Nulls Only`, pagination |
-| **Rich HTML / JS Outputs** | Full support (Matplotlib PNG lightbox, Plotly, Altair, PyGWalker) | Text / DataFrame / traceback / plot lightbox metadata |
+| **Rich HTML / JS Outputs** | Matplotlib PNG lightbox, executable `<script>` / `application/javascript` outputs (Plotly/Altair/PyGWalker), and two-way basic `ipywidgets` comm bridge (`Slider`, `Checkbox`, `Dropdown`, `Text`) | Text / DataFrame / traceback / plot lightbox metadata |
 | **Remote Mode** | `host` / `cloud` (`BJRP v1`) | `lite host` / `lite cloud` (`BJRP v1`, optional `[lite-host]` extra) |
 | **Known Limitations** | Requires system WebView runtime (WebView2 / WebKitGTK / WKWebView) | **Not a full Jupyter replacement:** no interactive JS ipywidgets, no step-through debugger, no embedded HTML/JS plotting libraries |
 

@@ -25,6 +25,7 @@ class KernelBridge:
         self.kc: Any = None
         self.execution_count: int = 0
         self.started_at: float = 0.0
+        self._widgets: Dict[str, Dict[str, Any]] = {}
 
     def start(self, cwd: Optional[str] = None) -> None:
         if self.kc is not None:
@@ -96,6 +97,24 @@ class KernelBridge:
                         "traceback": content.get("traceback", []),
                     }
                 )
+            elif mtype == "comm_open":
+                cid = content.get("comm_id", "")
+                cdata = content.get("data", {})
+                state = cdata.get("state", {}) if isinstance(cdata, dict) else {}
+                if cid:
+                    self._widgets[cid] = dict(state)
+                outputs.append({"output_type": "widget_comm", "action": "open", "comm_id": cid, "state": state})
+            elif mtype == "comm_msg":
+                cid = content.get("comm_id", "")
+                cdata = content.get("data", {})
+                state = cdata.get("state", {}) if isinstance(cdata, dict) else {}
+                if cid and cid in self._widgets and isinstance(state, dict):
+                    self._widgets[cid].update(state)
+                outputs.append({"output_type": "widget_comm", "action": "update", "comm_id": cid, "state": state})
+            elif mtype == "comm_close":
+                cid = content.get("comm_id", "")
+                self._widgets.pop(cid, None)
+                outputs.append({"output_type": "widget_comm", "action": "close", "comm_id": cid})
             elif mtype == "status" and content.get("execution_state") == "idle":
                 break
 
@@ -164,6 +183,24 @@ class KernelBridge:
             content = msg.get("content", {})
             if mtype == "stream" and content.get("name") == "stdout":
                 chunks.append(content.get("text", ""))
+            elif mtype == "comm_open":
+                cid = content.get("comm_id", "")
+                cdata = content.get("data", {})
+                state = cdata.get("state", {}) if isinstance(cdata, dict) else {}
+                if cid:
+                    self._widgets[cid] = dict(state)
+                outputs.append({"output_type": "widget_comm", "action": "open", "comm_id": cid, "state": state})
+            elif mtype == "comm_msg":
+                cid = content.get("comm_id", "")
+                cdata = content.get("data", {})
+                state = cdata.get("state", {}) if isinstance(cdata, dict) else {}
+                if cid and cid in self._widgets and isinstance(state, dict):
+                    self._widgets[cid].update(state)
+                outputs.append({"output_type": "widget_comm", "action": "update", "comm_id": cid, "state": state})
+            elif mtype == "comm_close":
+                cid = content.get("comm_id", "")
+                self._widgets.pop(cid, None)
+                outputs.append({"output_type": "widget_comm", "action": "close", "comm_id": cid})
             elif mtype == "status" and content.get("execution_state") == "idle":
                 break
         raw = "".join(chunks).strip()
@@ -502,6 +539,48 @@ class KernelBridge:
             "        print(_bj_json.dumps({'ok': True, 'base_kpi': _kpi(_bj_b), 'tgt_kpi': _kpi(_bj_t), 'schema': _schema, 'overlay': _overlay, 'num_cols': _num_both, 'num_cols_b': _num_b, 'num_cols_t': _num_t, 'row_diffs': _diffs, 'df_vars': sorted(_dfs)}))\n"
         )
         return self._eval_json(snippet, timeout=30.0)
+
+    def widget_update(self, comm_id: str, state: Dict[str, Any]) -> Dict[str, Any]:
+        """Send a real ipywidgets comm_msg state update back to the live ipykernel."""
+        if not comm_id or self.kc is None:
+            return {"ok": False, "error": "Kernel not running or missing comm_id"}
+        try:
+            msg = self.kc.session.msg(
+                "comm_msg",
+                {"comm_id": comm_id, "data": {"method": "update", "state": state, "buffer_paths": []}},
+            )
+            self.kc.shell_channel.send(msg)
+            self._widgets.setdefault(comm_id, {}).update(state)
+            return {"ok": True, "comm_id": comm_id, "state": self._widgets[comm_id]}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def debug_inspect(self, code: str, breakpoints: Optional[List[int]] = None) -> Dict[str, Any]:
+        """Execute a snippet with sys.settrace to capture line-by-line steps and local variable snapshots."""
+        self.start()
+        bps = set(breakpoints or [])
+        snippet = (
+            "import json as _bj_json, sys as _bj_sys\n"
+            f"_bj_code = {code!r}\n"
+            f"_bj_bps = {sorted(bps)!r}\n"
+            "_bj_steps = []\n"
+            "def _bj_trace(frame, event, arg):\n"
+            "    if event == 'line' and frame.f_code.co_filename == '<bj_debug>':\n"
+            "        ln = frame.f_lineno\n"
+            "        loc = {k: repr(v)[:60] for k, v in frame.f_locals.items() if not k.startswith('_bj_')}\n"
+            "        _bj_steps.append({'line': ln, 'is_bp': ln in _bj_bps, 'locals': loc})\n"
+            "    return _bj_trace\n"
+            "_bj_err = ''\n"
+            "_bj_sys.settrace(_bj_trace)\n"
+            "try:\n"
+            "    exec(compile(_bj_code, '<bj_debug>', 'exec'), globals())\n"
+            "except Exception as _e:\n"
+            "    _bj_err = f'{type(_e).__name__}: {_e}'\n"
+            "finally:\n"
+            "    _bj_sys.settrace(None)\n"
+            "print(_bj_json.dumps({'ok': not _bj_err, 'error': _bj_err, 'steps': _bj_steps[:200]}))\n"
+        )
+        return self._eval_json(snippet, timeout=20.0)
 
     def complete_code(self, code: str, cursor_pos: int, timeout: float = 5.0) -> Dict[str, Any]:
         """Request real kernel autocompletions via ipykernel `complete_request`."""
@@ -862,6 +941,10 @@ def handle_rpc_loop() -> int:
                     col_name=req.get("col_name", ""),
                     col_b=req.get("col_b", ""),
                 )
+            elif method == "widget_update":
+                result = bridge.widget_update(req.get("comm_id", ""), req.get("state", {}) or {})
+            elif method == "debug_inspect":
+                result = bridge.debug_inspect(req.get("code", ""), req.get("breakpoints", []))
             elif method == "complete_code":
                 result = bridge.complete_code(req.get("code", ""), int(req.get("cursor_pos", 0) or 0))
             elif method == "list_kernels":

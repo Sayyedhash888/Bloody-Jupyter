@@ -1609,8 +1609,93 @@
     });
   }
 
+  const _bjWidgets = new Map();
+
+  function hydrateScripts(container) {
+    container.querySelectorAll("script").forEach((oldScript) => {
+      const s = document.createElement("script");
+      for (const attr of oldScript.attributes) {
+        s.setAttribute(attr.name, attr.value);
+      }
+      s.async = false;
+      if (oldScript.textContent) s.textContent = oldScript.textContent;
+      oldScript.parentNode.replaceChild(s, oldScript);
+    });
+  }
+
+  function renderWidgetView(modelId) {
+    const st = _bjWidgets.get(modelId) || {};
+    const wrap = document.createElement("div");
+    wrap.className = "bj-dw-group";
+    wrap.style.padding = "6px 8px";
+    const desc = document.createElement("span");
+    desc.textContent = st.description || "";
+    desc.style.fontWeight = "600";
+    if (desc.textContent) wrap.appendChild(desc);
+
+    const modelName = String(st._model_name || "");
+    if (modelName.includes("Slider")) {
+      const inp = document.createElement("input");
+      inp.type = "range";
+      inp.min = st.min ?? 0; inp.max = st.max ?? 100; inp.step = st.step ?? 1;
+      inp.value = st.value ?? 0;
+      const valLbl = document.createElement("span");
+      valLbl.textContent = String(inp.value);
+      inp.addEventListener("input", () => {
+        valLbl.textContent = inp.value;
+        const v = modelName.includes("Float") ? Number(inp.value) : Math.round(Number(inp.value));
+        st.value = v;
+        rpc("widget_update", { comm_id: modelId, state: { value: v } });
+      });
+      wrap.append(inp, valLbl);
+    } else if (modelName.includes("Checkbox")) {
+      const inp = document.createElement("input");
+      inp.type = "checkbox"; inp.checked = Boolean(st.value);
+      inp.addEventListener("change", () => {
+        st.value = inp.checked;
+        rpc("widget_update", { comm_id: modelId, state: { value: inp.checked } });
+      });
+      wrap.appendChild(inp);
+    } else if (modelName.includes("Dropdown") && Array.isArray(st._options_labels)) {
+      const sel = document.createElement("select"); sel.className = "bj-dw-select";
+      st._options_labels.forEach((lbl, idx) => {
+        const o = document.createElement("option"); o.value = String(idx); o.textContent = lbl;
+        if (st.index === idx) o.selected = true;
+        sel.appendChild(o);
+      });
+      sel.addEventListener("change", () => {
+        const idx = Number(sel.value); st.index = idx;
+        rpc("widget_update", { comm_id: modelId, state: { index: idx } });
+      });
+      wrap.appendChild(sel);
+    } else if (modelName.includes("Text")) {
+      const inp = document.createElement("input"); inp.type = "text"; inp.className = "bj-dw-input";
+      inp.value = st.value || "";
+      inp.addEventListener("change", () => {
+        st.value = inp.value;
+        rpc("widget_update", { comm_id: modelId, state: { value: inp.value } });
+      });
+      wrap.appendChild(inp);
+    } else {
+      const span = document.createElement("span");
+      span.textContent = st.value != null ? String(st.value) : `[Widget ${modelName || modelId.slice(0, 8)}]`;
+      wrap.appendChild(span);
+    }
+    return wrap;
+  }
+
   function renderOutput(out, cellIdx) {
     const el = document.createElement("div");
+    if (out.output_type === "widget_comm") {
+      if (out.action === "open" && out.comm_id) {
+        _bjWidgets.set(out.comm_id, Object.assign({}, _bjWidgets.get(out.comm_id), out.state || {}));
+      } else if (out.action === "update" && out.comm_id) {
+        _bjWidgets.set(out.comm_id, Object.assign({}, _bjWidgets.get(out.comm_id), out.state || {}));
+      } else if (out.action === "close" && out.comm_id) {
+        _bjWidgets.delete(out.comm_id);
+      }
+      return el;
+    }
     if (out.output_type === "stream") {
       const pre = document.createElement("pre");
       pre.className = "bj-out-text";
@@ -1638,6 +1723,17 @@
         els.lightbox.hidden = false;
       });
       el.appendChild(img);
+    } else if (data["application/vnd.jupyter.widget-view+json"]) {
+      const wv = data["application/vnd.jupyter.widget-view+json"];
+      el.appendChild(renderWidgetView(wv.model_id));
+    } else if (data["application/javascript"]) {
+      const jsStr = Array.isArray(data["application/javascript"]) ? data["application/javascript"].join("") : String(data["application/javascript"]);
+      const holder = document.createElement("div");
+      const s = document.createElement("script");
+      s.textContent = jsStr;
+      holder.appendChild(s);
+      el.appendChild(holder);
+      setTimeout(() => hydrateScripts(holder), 0);
     } else if (data["text/html"]) {
       const tab = currentTab();
       const cell = tab && tab.cells[cellIdx];
@@ -1653,7 +1749,7 @@
       wrap.className = "bj-out-table-wrap";
       const bar = document.createElement("div");
       bar.className = "bj-out-table-bar";
-      bar.innerHTML = "<span>HTML / Table Output</span>";
+      bar.innerHTML = "<span>HTML / Interactive Output</span>";
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "bj-pill-btn";
@@ -1666,7 +1762,8 @@
       bar.appendChild(btn);
       const scroll = document.createElement("div");
       scroll.className = "bj-out-table-scroll";
-      scroll.innerHTML = Array.isArray(data["text/html"]) ? data["text/html"].join("") : data["text/html"];
+      scroll.innerHTML = htmlStr;
+      setTimeout(() => hydrateScripts(scroll), 0);
       wrap.append(bar, scroll);
       el.appendChild(wrap);
     } else if (data["text/plain"]) {
