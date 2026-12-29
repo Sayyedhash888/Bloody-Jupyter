@@ -199,7 +199,7 @@ static void bj_set_webview_low_memory(webview_t w) {
     if (!w) {
         return;
     }
-    void *ctrl_raw = webview_get_native_handle(w, WEBVIEW_NATIVE_HANDLE_KIND_WEBVIEW_CONTROLLER);
+    void *ctrl_raw = webview_get_native_handle(w, WEBVIEW_NATIVE_HANDLE_KIND_BROWSER_CONTROLLER);
     if (!ctrl_raw) {
         return;
     }
