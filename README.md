@@ -15,7 +15,7 @@ A lightweight desktop Jupyter notebook client built as a **hybrid of Blood (`ano
 ### Normal Mode — Pro Data Workbench (`bloody jupyter`)
 Opens `.csv`, `.tsv`, `.parquet`, `.xlsx`, `.json` files directly into a dedicated Data File Tab (and auto-opens on DataFrame outputs) with **`Grid`**, **`Transpose`**, **`Stats`**, **`Corr`**, **`Charts`** (full-dataset interactive SVG Scatter, Histogram+KDE, Box Plot, Bar, Line, 2D Hexbin with `OLS R²` & hue legend), **`Compare`** (dual `Baseline` / `Target` dropdowns, `⇄ Swap`, KPI delta strip, Schema Diff, overlaid histograms, Row & Cell Diffs), and **`Code`** (`Insert & Run Below`).
 
-![Normal Mode Pro Data Wrangler](assets/screenshots/normal-data-wrangler.png)
+![Normal Mode Pro Data Wrangler](assets/screenshots/normal-data-wrangler-v033.png)
 
 #### Stats Card Grid, Correlation Heatmap & Full-Dataset Charts Studio
 ![Normal Mode Stats](assets/screenshots/normal-stats.png)
@@ -25,7 +25,7 @@ Opens `.csv`, `.tsv`, `.parquet`, `.xlsx`, `.json` files directly into a dedicat
 ### Lite Mode — Zero-Chromium Native GPU (`bloody jupyter lite`)
 Native GPU Data Wrangler with full-dataset profiling (`20,640 × 10 · 207 nulls · 0 dup · 1.73 MB`), 8-bin mini-histograms, sortable headers, numeric/SQL filters, `Drop NA`, `Fill NA`, `Dedup`, `Trim`, `One-Hot`, `Scale 0-1`, `Nulls Only`, `Insert Code`, and row/column pagination.
 
-![Lite Mode Pro Data Wrangler](assets/screenshots/lite-data-wrangler.png)
+![Lite Mode Pro Data Wrangler](assets/screenshots/lite-data-wrangler-v033.png)
 ![Lite Mode Correlation Pairs](assets/screenshots/lite-corr.png)
 
 ### Measured Idle Footprint — Windows Task Manager (`v0.3.3`)
