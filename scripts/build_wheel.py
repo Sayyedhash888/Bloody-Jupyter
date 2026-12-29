@@ -345,7 +345,16 @@ def main() -> int:
 
     lite_name = "bloody-lite.exe" if is_windows else "bloody-lite"
     lite_bin = ROOT / lite_name
-    run([blood_bin, "build", "bloody_jupyter.native_ui.main", "--release", "-o", str(lite_bin)], env=build_env)
+    pkg_blood = ROOT / "package.blood"
+    orig_pkg_blood = pkg_blood.read_text(encoding="utf-8") if is_windows and pkg_blood.is_file() else None
+    try:
+        if orig_pkg_blood is not None:
+            patched = orig_pkg_blood.replace('product: "Bloody"', 'product: "Bloody Lite"').replace('description: "Bloody"', 'description: "Bloody Lite"')
+            pkg_blood.write_text(patched, encoding="utf-8")
+        run([blood_bin, "build", "bloody_jupyter.native_ui.main", "--release", "-o", str(lite_bin)], env=build_env)
+    finally:
+        if orig_pkg_blood is not None:
+            pkg_blood.write_text(orig_pkg_blood, encoding="utf-8")
 
     # 2. Stage binaries and runtime DLLs into python/bloody_jupyter/bin/.
     BIN_DIR.mkdir(parents=True, exist_ok=True)

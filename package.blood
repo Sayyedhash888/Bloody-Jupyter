@@ -1,12 +1,12 @@
 Package {
     name: "bloody_jupyter"
-    version: "0.3.0"
+    version: "0.3.1"
     entry: "bloody_jupyter.main"
     src: "src"
     windows: Windows {
         icon: "assets/bloody-jupyter.ico"
-        product: "Bloody Jupyter"
-        description: "Ultra-lightweight native desktop Jupyter client written in Blood"
+        product: "Bloody"
+        description: "Bloody"
     }
     ffi: Ffi {
         symbols: [

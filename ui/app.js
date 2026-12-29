@@ -649,32 +649,119 @@
 
     const filterCol = opts.filterCol || "";
     const includeSummary = Boolean(opts.includeSummary);
-    const resp = await rpc("wrangler_page", { var_name: guessVar, page, page_size: pageSize, search, filter_col: filterCol, sort_col: sortCol, sort_asc: sortAsc, include_summary: includeSummary });
+    const nullsOnly = opts.nullsOnly !== undefined ? Boolean(opts.nullsOnly) : Boolean(cell.wrangler && cell.wrangler.nulls_only);
+    const viewMode = opts.viewMode || (cell.wrangler && cell.wrangler.view_mode) || "grid";
+    const resp = await rpc("wrangler_page", { var_name: guessVar, page, page_size: pageSize, search, filter_col: filterCol, sort_col: sortCol, sort_asc: sortAsc, include_summary: includeSummary, nulls_only: nullsOnly });
     if (resp && resp.ok && resp.result && !resp.result.error && Array.isArray(resp.result.columns)) {
-      cell.wrangler = { ...resp.result, search, filter_col: filterCol, sort_col: sortCol, sort_asc: sortAsc, include_summary: includeSummary };
+      cell.wrangler = { ...resp.result, search, filter_col: filterCol, sort_col: sortCol, sort_asc: sortAsc, include_summary: includeSummary, nulls_only: nullsOnly, view_mode: viewMode };
       render();
-    } else {
+    } else if (!opts.silent) {
       const msg = (resp && resp.result && resp.result.error) || (resp && resp.error) || "No DataFrame available to inspect.";
       cell.outputs = [...(cell.outputs || []), { output_type: "error", traceback: [msg] }];
       render();
     }
   }
 
+  function computeLiveCorr(cols, rows) {
+    const numCols = cols.filter((c) => /int|float|uint|double/i.test(String(c.dtype || ""))).map((c) => c.name);
+    if (numCols.length < 2 || rows.length < 2) return null;
+    const vals = {};
+    const means = {};
+    numCols.forEach((n) => {
+      const arr = rows.map((r) => {
+        const v = Number(r[n]);
+        return Number.isFinite(v) ? v : NaN;
+      });
+      vals[n] = arr;
+      const valid = arr.filter(Number.isFinite);
+      means[n] = valid.length ? valid.reduce((a, b) => a + b, 0) / valid.length : NaN;
+    });
+    const pearson = (a, b) => {
+      const va = vals[a], vb = vals[b], ma = means[a], mb = means[b];
+      let num = 0, da = 0, db = 0, cnt = 0;
+      for (let i = 0; i < va.length; i++) {
+        if (!Number.isFinite(va[i]) || !Number.isFinite(vb[i])) continue;
+        const xa = va[i] - ma, xb = vb[i] - mb;
+        num += xa * xb; da += xa * xa; db += xb * xb; cnt++;
+      }
+      if (cnt < 2 || da === 0 || db === 0) return NaN;
+      return num / Math.sqrt(da * db);
+    };
+    const pairs = [];
+    const matrix = {};
+    numCols.forEach((a) => {
+      matrix[a] = {};
+      numCols.forEach((b) => {
+        const r = a === b ? 1 : pearson(a, b);
+        matrix[a][b] = r;
+        if (a < b && Number.isFinite(r)) pairs.push({ a, b, r, abs: Math.abs(r) });
+      });
+    });
+    pairs.sort((x, y) => y.abs - x.abs);
+    return { numCols, matrix, pairs };
+  }
+
   function renderInlineWrangler(dw, cellIdx) {
     const wrap = document.createElement("div");
     wrap.className = "bj-dw";
     const cols = Array.isArray(dw.columns) ? dw.columns : [];
+    const rows = Array.isArray(dw.rows) ? dw.rows : [];
     const total = Number(dw.total_rows || 0);
     const page = Number(dw.page || 0);
     const pageSize = Number(dw.page_size || 50);
     const totalPages = Math.max(1, Math.ceil(total / pageSize));
+    const viewMode = dw.view_mode || "grid";
+    const totalNulls = cols.reduce((acc, c) => acc + Number(c.nulls || 0), 0);
+    const totalCells = Math.max(1, total * cols.length);
+    const nullPct = ((totalNulls / totalCells) * 100).toFixed(1);
+    const vn = dw.var_name || "df";
 
     const bar = document.createElement("div");
     bar.className = "bj-dw-bar";
 
     const left = document.createElement("div");
     left.className = "bj-dw-group";
-    left.innerHTML = `<span class="bj-dw-title">${escapeHtml(dw.var_name || "df")}</span><span class="bj-dw-meta">${total.toLocaleString()} × ${cols.length}</span>`;
+    left.innerHTML = `<span class="bj-dw-title">${escapeHtml(vn)}</span><span class="bj-dw-meta">${total.toLocaleString()} × ${cols.length} · ${totalNulls.toLocaleString()} nulls (${nullPct}%)</span>`;
+
+    const mkBtn = (label, fn, active = false) => {
+      const b = document.createElement("button");
+      b.type = "button"; b.className = "bj-pill-btn" + (active ? " bj-dw-active" : ""); b.textContent = label;
+      b.addEventListener("click", fn);
+      return b;
+    };
+    const setView = (mode) => {
+      if (mode === "stats" && !dw.include_summary) {
+        openInlineWrangler(cellIdx, vn, { page, pageSize, search: dw.search, filterCol: dw.filter_col, sortCol: dw.sort_col, sortAsc: dw.sort_asc, includeSummary: true }).then(() => {
+          const cur = currentTab().cells[cellIdx];
+          if (cur && cur.wrangler) { cur.wrangler.view_mode = "stats"; render(); }
+        });
+        return;
+      }
+      dw.view_mode = mode;
+      render();
+    };
+    const topRight = document.createElement("div");
+    topRight.className = "bj-dw-group";
+    topRight.append(
+      mkBtn("Grid", () => setView("grid"), viewMode === "grid"),
+      mkBtn("Stats", () => setView("stats"), viewMode === "stats"),
+      mkBtn("Corr", () => setView("corr"), viewMode === "corr"),
+      mkBtn("Code", () => setView("code"), viewMode === "code"),
+      mkBtn("Export CSV", async () => {
+        const r = await rpc("export_csv", { var_name: vn, search: dw.search, filter_col: dw.filter_col });
+        if (r && r.ok && r.result && r.result.ok) els.statusMsg.textContent = `Exported ${r.result.rows} rows -> ${r.result.path}`;
+      }),
+      mkBtn("Close", () => {
+        const cur = currentTab().cells[cellIdx];
+        if (cur) { cur.wranglerDismissed = true; delete cur.wrangler; delete cur._wranglerLoading; }
+        render();
+      })
+    );
+    bar.append(left, topRight);
+
+    // Transform & Filter Bar
+    const tbar = document.createElement("div");
+    tbar.className = "bj-dw-bar bj-dw-subbar";
 
     const colSel = document.createElement("select");
     colSel.className = "bj-dw-select";
@@ -691,22 +778,14 @@
     const searchIn = document.createElement("input");
     searchIn.type = "text";
     searchIn.className = "bj-dw-input";
-    searchIn.placeholder = "Filter rows...";
+    searchIn.placeholder = "Filter rows (Enter)...";
     searchIn.value = dw.search || "";
     searchIn.addEventListener("keydown", (ev) => {
       if (ev.key === "Enter") {
-        openInlineWrangler(cellIdx, dw.var_name, { page: 0, pageSize, search: searchIn.value, filterCol: colSel.value, sortCol: dw.sort_col, sortAsc: dw.sort_asc });
+        openInlineWrangler(cellIdx, vn, { page: 0, pageSize, search: searchIn.value, filterCol: colSel.value, sortCol: dw.sort_col, sortAsc: dw.sort_asc, includeSummary: dw.include_summary });
       }
     });
 
-    const right = document.createElement("div");
-    right.className = "bj-dw-group";
-    const mkBtn = (label, fn) => {
-      const b = document.createElement("button");
-      b.type = "button"; b.className = "bj-pill-btn"; b.textContent = label;
-      b.addEventListener("click", fn);
-      return b;
-    };
     const insertCode = (line) => {
       const tab = currentTab();
       tab.cells.splice(cellIdx + 1, 0, makeCell("code", line));
@@ -714,70 +793,193 @@
       tab.dirty = true;
       render();
     };
-    right.append(
+    const tLeft = document.createElement("div");
+    tLeft.className = "bj-dw-group";
+    tLeft.append(
       colSel,
       searchIn,
-      mkBtn("Drop NA", () => insertCode(colSel.value ? `${dw.var_name} = ${dw.var_name}.dropna(subset=[${JSON.stringify(colSel.value)}])` : `${dw.var_name} = ${dw.var_name}.dropna()`)),
+      mkBtn("Apply", () => openInlineWrangler(cellIdx, vn, { page: 0, pageSize, search: searchIn.value, filterCol: colSel.value, sortCol: dw.sort_col, sortAsc: dw.sort_asc, includeSummary: dw.include_summary })),
+      mkBtn(dw.nulls_only ? "Nulls Only*" : "Nulls Only", () => openInlineWrangler(cellIdx, vn, { page: 0, pageSize, search: searchIn.value, filterCol: colSel.value, sortCol: dw.sort_col, sortAsc: dw.sort_asc, includeSummary: dw.include_summary, nullsOnly: !dw.nulls_only }), Boolean(dw.nulls_only)),
+      mkBtn("Reset", () => openInlineWrangler(cellIdx, vn, { page: 0, pageSize, search: "", filterCol: "", sortCol: "", sortAsc: true, includeSummary: dw.include_summary, nullsOnly: false }))
+    );
+    const tRight = document.createElement("div");
+    tRight.className = "bj-dw-group";
+    tRight.append(
+      mkBtn("Drop NA", () => insertCode(colSel.value ? `${vn} = ${vn}.dropna(subset=[${JSON.stringify(colSel.value)}])` : `${vn} = ${vn}.dropna()`)),
       mkBtn("Fill NA", () => {
         const c = colSel.value;
-        insertCode(c ? `${dw.var_name}[${JSON.stringify(c)}] = ${dw.var_name}[${JSON.stringify(c)}].fillna(${dw.var_name}[${JSON.stringify(c)}].median())` : `${dw.var_name} = ${dw.var_name}.fillna(${dw.var_name}.median(numeric_only=True))`);
+        insertCode(c ? `${vn}[${JSON.stringify(c)}] = ${vn}[${JSON.stringify(c)}].fillna(${vn}[${JSON.stringify(c)}].median())` : `${vn} = ${vn}.fillna(${vn}.median(numeric_only=True))`);
       }),
-      mkBtn("Dedup", () => insertCode(colSel.value ? `${dw.var_name} = ${dw.var_name}.drop_duplicates(subset=[${JSON.stringify(colSel.value)}])` : `${dw.var_name} = ${dw.var_name}.drop_duplicates()`)),
-      mkBtn(dw.include_summary ? "Hide Stats" : "Summary", () => openInlineWrangler(cellIdx, dw.var_name, { page, pageSize, search: dw.search, filterCol: dw.filter_col, sortCol: dw.sort_col, sortAsc: dw.sort_asc, includeSummary: !dw.include_summary })),
-      mkBtn("Export CSV", async () => {
-        const r = await rpc("export_csv", { var_name: dw.var_name, search: dw.search, filter_col: dw.filter_col });
-        if (r && r.ok && r.result && r.result.ok) els.statusMsg.textContent = `Exported ${r.result.rows} rows -> ${r.result.path}`;
+      mkBtn("Dedup", () => insertCode(colSel.value ? `${vn} = ${vn}.drop_duplicates(subset=[${JSON.stringify(colSel.value)}])` : `${vn} = ${vn}.drop_duplicates()`)),
+      mkBtn("Trim", () => {
+        const c = colSel.value;
+        insertCode(c ? `${vn}[${JSON.stringify(c)}] = ${vn}[${JSON.stringify(c)}].astype(str).str.strip()` : `for _c in ${vn}.select_dtypes(include="object").columns:\n    ${vn}[_c] = ${vn}[_c].astype(str).str.strip()`);
       }),
-      mkBtn("Close", () => { delete currentTab().cells[cellIdx].wrangler; render(); })
+      mkBtn("One-Hot", () => {
+        const c = colSel.value;
+        insertCode(c ? `${vn} = pd.get_dummies(${vn}, columns=[${JSON.stringify(c)}], dtype=int)` : `${vn} = pd.get_dummies(${vn}, dtype=int)`);
+      }),
+      mkBtn("Scale 0-1", () => {
+        const c = colSel.value;
+        insertCode(c ? `${vn}[${JSON.stringify(c)}] = (${vn}[${JSON.stringify(c)}] - ${vn}[${JSON.stringify(c)}].min()) / (${vn}[${JSON.stringify(c)}].max() - ${vn}[${JSON.stringify(c)}].min())` : `_num = ${vn}.select_dtypes(include="number").columns\n${vn}[_num] = (${vn}[_num] - ${vn}[_num].min()) / (${vn}[_num].max() - ${vn}[_num].min())`);
+      })
     );
-    bar.append(left, right);
+    tbar.append(tLeft, tRight);
 
-    const scroll = document.createElement("div");
-    scroll.className = "bj-dw-scroll";
-    const table = document.createElement("table");
-    table.className = "bj-dw-table";
-    const thead = document.createElement("thead");
-    const htr = document.createElement("tr");
-    cols.forEach((c) => {
-      const th = document.createElement("th");
-      const arrow = dw.sort_col === c.name ? (dw.sort_asc ? " ▲" : " ▼") : "";
-      const statsHtml = (dw.include_summary && c.stats)
-        ? `<span class="bj-dw-stats">min ${c.stats.min} · μ ${c.stats.mean} · med ${c.stats.median}<br/>std ${c.stats.std} · max ${c.stats.max}</span>`
-        : "";
-      th.innerHTML = `${escapeHtml(c.name)}${arrow}<span class="bj-dw-col-meta">${escapeHtml(c.dtype)} · ${c.nulls || 0} null</span>${statsHtml}${buildSparkSvg(c.profile)}`;
-      th.addEventListener("click", () => {
-        const nextAsc = dw.sort_col === c.name ? !dw.sort_asc : true;
-        openInlineWrangler(cellIdx, dw.var_name, { page: 0, pageSize, search: dw.search, sortCol: c.name, sortAsc: nextAsc });
-      });
-      htr.appendChild(th);
-    });
-    thead.appendChild(htr);
+    const body = document.createElement("div");
+    body.className = "bj-dw-scroll";
 
-    const tbody = document.createElement("tbody");
-    (dw.rows || []).forEach((r) => {
-      const tr = document.createElement("tr");
+    if (viewMode === "stats") {
+      const grid = document.createElement("div");
+      grid.className = "bj-dw-stats-grid";
       cols.forEach((c) => {
-        const td = document.createElement("td");
-        td.textContent = r[c.name] == null ? "null" : String(r[c.name]);
-        tr.appendChild(td);
+        const card = document.createElement("div");
+        card.className = "bj-dw-stat-card";
+        const np = total > 0 ? ((Number(c.nulls || 0) / total) * 100).toFixed(1) : "0.0";
+        const st = c.stats || {};
+        card.innerHTML = `<div class="bj-dw-sc-hdr"><strong>${escapeHtml(c.name)}</strong><span class="bj-dw-col-meta">${escapeHtml(c.dtype)}</span></div>`
+          + `<div class="bj-dw-col-meta">${Number(c.nulls || 0)} nulls (${np}%)</div>`
+          + (st.mean !== undefined ? `<div class="bj-dw-stats">min: ${st.min} · max: ${st.max}<br/>mean: ${st.mean} · med: ${st.median}<br/>std: ${st.std}</div>` : `<div class="bj-dw-stats">Categorical / non-numeric</div>`)
+          + buildSparkSvg(c.profile);
+        grid.appendChild(card);
       });
-      tbody.appendChild(tr);
-    });
-    table.append(thead, tbody);
-    scroll.appendChild(table);
+      body.appendChild(grid);
+    } else if (viewMode === "corr") {
+      const res = computeLiveCorr(cols, rows);
+      if (!res) {
+        body.innerHTML = `<div class="bj-dw-empty">Need at least 2 numeric columns and 2 rows to compute Pearson correlation.</div>`;
+      } else {
+        const box = document.createElement("div");
+        box.className = "bj-dw-corr-wrap";
+        const tbl = document.createElement("table");
+        tbl.className = "bj-dw-table";
+        const th = document.createElement("thead");
+        const htr = document.createElement("tr");
+        htr.innerHTML = `<th></th>` + res.numCols.map((n) => `<th>${escapeHtml(n)}</th>`).join("");
+        th.appendChild(htr);
+        const tb = document.createElement("tbody");
+        res.numCols.forEach((a) => {
+          const tr = document.createElement("tr");
+          let html = `<td><strong>${escapeHtml(a)}</strong></td>`;
+          res.numCols.forEach((b) => {
+            const r = res.matrix[a][b];
+            const alpha = Number.isFinite(r) ? Math.min(0.65, Math.abs(r) * 0.65).toFixed(2) : 0;
+            const bg = Number.isFinite(r) ? (r >= 0 ? `rgba(37,99,235,${alpha})` : `rgba(220,38,38,${alpha})`) : "transparent";
+            html += `<td style="background:${bg};text-align:right">${Number.isFinite(r) ? r.toFixed(2) : "—"}</td>`;
+          });
+          tr.innerHTML = html;
+          tb.appendChild(tr);
+        });
+        tbl.append(th, tb);
+        const plist = document.createElement("div");
+        plist.className = "bj-dw-pairs";
+        plist.innerHTML = `<strong>Top Pairs (current page sample of ${rows.length} rows):</strong> `
+          + res.pairs.slice(0, 6).map((p) => `${escapeHtml(p.a)} ↔ ${escapeHtml(p.b)} (<code>${p.r >= 0 ? "+" : ""}${p.r.toFixed(2)}</code>)`).join(" · ");
+        box.append(tbl, plist);
+        body.appendChild(box);
+      }
+    } else if (viewMode === "code") {
+      const lines = [`# Reproducible Data Wrangler pipeline for ${vn}`, `df_w = ${vn}.copy()`];
+      if (dw.search) {
+        if (dw.filter_col) {
+          lines.push(`df_w = df_w[df_w[${JSON.stringify(dw.filter_col)}].astype(str).str.contains(${JSON.stringify(dw.search)}, case=False, na=False)]`);
+        } else {
+          lines.push(`df_w = df_w[df_w.astype(str).apply(lambda r: ${JSON.stringify(dw.search.toLowerCase())} in " ".join(r.values).lower(), axis=1)]`);
+        }
+      }
+      if (dw.sort_col) {
+        lines.push(`df_w = df_w.sort_values(by=${JSON.stringify(dw.sort_col)}, ascending=${dw.sort_asc ? "True" : "False"})`);
+      }
+      lines.push(`df_w.head(${pageSize})`);
+      const codeStr = lines.join("\n");
+      const cwrap = document.createElement("div");
+      cwrap.className = "bj-dw-code-wrap";
+      const pre = document.createElement("pre");
+      pre.className = "bj-dw-code";
+      pre.textContent = codeStr;
+      const acts = document.createElement("div");
+      acts.className = "bj-dw-group";
+      acts.append(
+        mkBtn("Insert as Cell", () => insertCode(codeStr)),
+        mkBtn("Copy Code", () => { if (navigator.clipboard) navigator.clipboard.writeText(codeStr); els.statusMsg.textContent = "Copied Pandas pipeline code"; })
+      );
+      cwrap.append(pre, acts);
+      body.appendChild(cwrap);
+    } else {
+      const table = document.createElement("table");
+      table.className = "bj-dw-table";
+      const thead = document.createElement("thead");
+      const htr = document.createElement("tr");
+      const idxTh = document.createElement("th");
+      idxTh.className = "bj-dw-idx";
+      idxTh.textContent = "#";
+      htr.appendChild(idxTh);
+      cols.forEach((c) => {
+        const th = document.createElement("th");
+        const arrow = dw.sort_col === c.name ? (dw.sort_asc ? " ▲" : " ▼") : "";
+        const np = total > 0 ? ((Number(c.nulls || 0) / total) * 100).toFixed(0) : "0";
+        th.innerHTML = `${escapeHtml(c.name)}${arrow}<span class="bj-dw-col-meta">${escapeHtml(c.dtype)} · ${c.nulls || 0} null (${np}%)</span>${buildSparkSvg(c.profile)}`;
+        th.addEventListener("click", () => {
+          const nextAsc = dw.sort_col === c.name ? !dw.sort_asc : true;
+          openInlineWrangler(cellIdx, vn, { page: 0, pageSize, search: dw.search, filterCol: dw.filter_col, sortCol: c.name, sortAsc: nextAsc, includeSummary: dw.include_summary, viewMode: "grid" });
+        });
+        htr.appendChild(th);
+      });
+      thead.appendChild(htr);
+
+      const tbody = document.createElement("tbody");
+      rows.forEach((r, ri) => {
+        const tr = document.createElement("tr");
+        const itd = document.createElement("td");
+        itd.className = "bj-dw-idx";
+        itd.textContent = String(page * pageSize + ri + 1);
+        tr.appendChild(itd);
+        cols.forEach((c) => {
+          const td = document.createElement("td");
+          const raw = r[c.name];
+          const isNull = raw == null || raw === "NaN" || raw === "nan";
+          if (isNull) {
+            td.className = "bj-dw-null";
+            td.textContent = "NaN";
+          } else {
+            td.textContent = String(raw);
+            td.title = "Click to copy value";
+            td.addEventListener("click", () => {
+              if (navigator.clipboard) navigator.clipboard.writeText(String(raw));
+              els.statusMsg.textContent = `Copied: ${String(raw).slice(0, 40)}`;
+            });
+          }
+          tr.appendChild(td);
+        });
+        tbody.appendChild(tr);
+      });
+      table.append(thead, tbody);
+      body.appendChild(table);
+    }
 
     const foot = document.createElement("div");
     foot.className = "bj-dw-foot";
+    const startRow = total === 0 ? 0 : page * pageSize + 1;
+    const endRow = Math.min(total, (page + 1) * pageSize);
     const info = document.createElement("span");
-    info.textContent = `Page ${page + 1} / ${totalPages}`;
+    info.textContent = `Showing ${startRow.toLocaleString()}–${endRow.toLocaleString()} of ${total.toLocaleString()} · Page ${page + 1} / ${totalPages}`;
     const nav = document.createElement("div");
     nav.className = "bj-dw-group";
-    const prev = mkBtn("Prev", () => { if (page > 0) openInlineWrangler(cellIdx, dw.var_name, { page: page - 1, pageSize, search: dw.search, sortCol: dw.sort_col, sortAsc: dw.sort_asc }); });
-    const next = mkBtn("Next", () => { if (page + 1 < totalPages) openInlineWrangler(cellIdx, dw.var_name, { page: page + 1, pageSize, search: dw.search, sortCol: dw.sort_col, sortAsc: dw.sort_asc }); });
-    nav.append(prev, next);
+    const psSel = document.createElement("select");
+    psSel.className = "bj-dw-select";
+    [25, 50, 100].forEach((sz) => {
+      const o = document.createElement("option");
+      o.value = String(sz); o.textContent = `${sz}/pg`;
+      if (sz === pageSize) o.selected = true;
+      psSel.appendChild(o);
+    });
+    psSel.addEventListener("change", () => openInlineWrangler(cellIdx, vn, { page: 0, pageSize: Number(psSel.value), search: dw.search, filterCol: dw.filter_col, sortCol: dw.sort_col, sortAsc: dw.sort_asc, includeSummary: dw.include_summary }));
+    const prev = mkBtn("Prev", () => { if (page > 0) openInlineWrangler(cellIdx, vn, { page: page - 1, pageSize, search: dw.search, filterCol: dw.filter_col, sortCol: dw.sort_col, sortAsc: dw.sort_asc, includeSummary: dw.include_summary }); });
+    const next = mkBtn("Next", () => { if (page + 1 < totalPages) openInlineWrangler(cellIdx, vn, { page: page + 1, pageSize, search: dw.search, filterCol: dw.filter_col, sortCol: dw.sort_col, sortAsc: dw.sort_asc, includeSummary: dw.include_summary }); });
+    nav.append(psSel, prev, next);
     foot.append(info, nav);
 
-    wrap.append(bar, scroll, foot);
+    wrap.append(bar, tbar, body, foot);
     return wrap;
   }
 
@@ -840,6 +1042,16 @@
       });
       el.appendChild(img);
     } else if (data["text/html"]) {
+      const tab = currentTab();
+      const cell = tab && tab.cells[cellIdx];
+      const htmlStr = Array.isArray(data["text/html"]) ? data["text/html"].join("") : String(data["text/html"]);
+      const isDfVar = cell && /^[A-Za-z_][A-Za-z0-9_]*$/.test((cell.source || "").trim());
+      if (cell && !cell.wrangler && !cell.wranglerDismissed && !cell._wranglerLoading && (isDfVar || /dataframe|ifr-pyg|<table/i.test(htmlStr))) {
+        cell._wranglerLoading = true;
+        setTimeout(() => {
+          openInlineWrangler(cellIdx, "", { silent: true }).finally(() => { if (cell) delete cell._wranglerLoading; });
+        }, 0);
+      }
       const wrap = document.createElement("div");
       wrap.className = "bj-out-table-wrap";
       const bar = document.createElement("div");
@@ -849,7 +1061,11 @@
       btn.type = "button";
       btn.className = "bj-pill-btn";
       btn.textContent = "Open in Data Wrangler";
-      btn.addEventListener("click", () => openInlineWrangler(cellIdx));
+      btn.addEventListener("click", () => {
+        const cur = currentTab().cells[cellIdx];
+        if (cur) delete cur.wranglerDismissed;
+        openInlineWrangler(cellIdx);
+      });
       bar.appendChild(btn);
       const scroll = document.createElement("div");
       scroll.className = "bj-out-table-scroll";
@@ -857,9 +1073,19 @@
       wrap.append(bar, scroll);
       el.appendChild(wrap);
     } else if (data["text/plain"]) {
+      const plainStr = Array.isArray(data["text/plain"]) ? data["text/plain"].join("") : String(data["text/plain"]);
+      const tab = currentTab();
+      const cell = tab && tab.cells[cellIdx];
+      const isDfVar = cell && /^[A-Za-z_][A-Za-z0-9_]*$/.test((cell.source || "").trim());
+      if (cell && !cell.wrangler && !cell.wranglerDismissed && !cell._wranglerLoading && isDfVar && /\[\d+\s+rows\s+x\s+\d+\s+columns\]|\.{3}\s+\.{3}/.test(plainStr)) {
+        cell._wranglerLoading = true;
+        setTimeout(() => {
+          openInlineWrangler(cellIdx, "", { silent: true }).finally(() => { if (cell) delete cell._wranglerLoading; });
+        }, 0);
+      }
       const pre = document.createElement("pre");
       pre.className = "bj-out-text";
-      pre.textContent = Array.isArray(data["text/plain"]) ? data["text/plain"].join("") : data["text/plain"];
+      pre.textContent = plainStr;
       el.appendChild(pre);
     }
     return el;

@@ -13,11 +13,20 @@ namespace bloody_jupyter.native_ui
 pub enum Msg {
     SelectCell(u64),
     EditCell(u64, str),
+    EditCellLine(u64, u64, str),
+    InsertCellLineAfter(u64, u64),
+    RemoveCellLine(u64, u64),
+    FocusCellLine(u64, u64),
+    RunCellAndAdvance(u64),
+    RunCellAndInsertBelow(u64),
+    AcceptCompletion(u64, u64, str),
     AddCell(str),
     DeleteCell(u64),
     MoveCellUp(u64),
     MoveCellDown(u64),
     RunSelected,
+    RunSelectedAndAdvance,
+    RunSelectedAndInsertBelow,
     RunCell(u64),
     RunAll,
     ClearOutputs,
@@ -30,6 +39,18 @@ pub enum Msg {
     OpenDirEntry(u64),
     GoParentDir,
     RefreshFiles,
+    FsStartNew(str),
+    FsStartRename(u64),
+    FsSetNameInput(str),
+    FsConfirm,
+    FsCancel,
+    FsCopy(u64),
+    FsPaste,
+    FsDelete(u64),
+    FsConfirmDelete(u64),
+    FsCancelDelete,
+    StopJob,
+    SavePrefs,
     SelectTab(u64),
     NewTab,
     CloseTab(u64),
@@ -37,6 +58,8 @@ pub enum Msg {
     SetTheme(u8),
     CycleAiProvider,
     SetAiKey(str),
+    SetAiUrl(str),
+    SetAiModel(str),
     SetAiPrompt(str),
     SendAiPrompt,
     WrangleCell(u64),
@@ -45,6 +68,10 @@ pub enum Msg {
     WranglePage(i64),
     WrangleFilter(str),
     WrangleToggleSummary,
+    WrangleSetView(u8),
+    WrangleSort(str),
+    WrangleColPage(i64),
+    PollJob,
     NoOp,
 }
 
@@ -59,15 +86,27 @@ pub struct WranglerState {
     pub cols_count: u64 = 0u64
     pub nulls_count: u64 = 0u64
     pub show_summary: bool = false
+    pub view_mode: u8 = 0u8 // 0=Grid, 1=Summary, 2=Corr, 3=Code
     pub drop_na: bool = false
     pub fill_na: bool = false
     pub dedup: bool = false
+    pub trim_ws: bool = false
+    pub nulls_only: bool = false
+    pub sort_col: str = ""
+    pub sort_asc: bool = true
+    pub col_offset: u64 = 0u64
+    pub dupes_count: u64 = 0u64
+    pub mem_mb: str = "0.0"
+    pub null_pct: str = "0.0"
+    pub corr_text: str = ""
+    pub code_text: str = ""
     pub status_note: str = ""
     pub table_text: str = ""
     pub header_text: str = ""
     pub summary_text: str = ""
     pub col_names: Vec<str> = Vec.new()
     pub col_meta: Vec<str> = Vec.new()
+    pub col_stats: Vec<str> = Vec.new()
     pub col_hists: Vec<Vec<u64>> = Vec.new()
     pub grid_rows: Vec<Vec<str>> = Vec.new()
     pub cache_path: str = ""
@@ -233,16 +272,33 @@ pub struct LiteState {
     pub file_filter: str = ""
     pub cwd: str = "."
     pub files: Vec<FileEntry>
+    pub fs_mode: str = "" // "", "new_file", "new_dir", "rename"
+    pub fs_target: str = ""
+    pub fs_input: str = ""
+    pub fs_clipboard: str = ""
+    pub fs_note: str = ""
+    pub fs_del_confirm: Option<u64> = .None
     pub kernel: str = "Python 3"
+    pub temp_dir: str = ""
     pub status: str = "Idle"
     pub active_tab: u64 = 0u64
     pub tabs: Vec<TabItem>
     pub last_vars: str = "No variables inspected yet.\nRun a cell to execute Python."
-    pub ai_provider: u8 = 0u8 // 0=OpenAI, 1=OpenRouter, 2=Gemini
+    pub ai_provider: u8 = 0u8 // 0=OpenAI, 1=OpenRouter, 2=Gemini, 3=Custom
     pub ai_key: str = ""
+    pub ai_url: str = ""
+    pub ai_model: str = ""
     pub ai_prompt: str = ""
     pub ai_reply: str = "Enter your API key and ask anything about your notebook."
     pub wrangler: WranglerState = WranglerState {}
+    pub job_active: bool = false
+    pub job_kind: str = ""
+    pub job_tab: u64 = 0u64
+    pub job_cell: u64 = 0u64
+    pub job_exec_count: i64 = 1
+    pub job_result_path: str = ""
+    pub job_done_path: str = ""
+    pub job_seq: u64 = 0u64
 }
 
 fn default_cells() -> Vec<NativeCell> {
@@ -301,6 +357,155 @@ fn font_mono(size: f32) -> ui.Font {
     ui.Font { size_pt: size, face: ui.FACE_MONO, explicit_face: true }
 }
 
+fn cell_line_id(cell_idx: u64, line_idx: u64) -> ui.Id {
+    ui.key("root")
+        .child("workspace")
+        .child("dock")
+        .child("cells_scroll")
+        .child("c_$cell_idx")
+        .child("c_${cell_idx}_body")
+        .child("c_${cell_idx}_lines")
+        .child("c_${cell_idx}_lr_$line_idx")
+        .child("c_${cell_idx}_l_$line_idx")
+}
+
+fn find_last(s: str, pat: str) -> i64 {
+    try {
+        s.rfind(pat)?.to_i64()
+    } catch {
+        _ => -1,
+    }
+}
+
+fn compute_completions(line: str, files: Vec<FileEntry>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        return move out
+    }
+    // 1. Filename completion inside quotes: e.g. pd.read_csv('h  or  open("t
+    let last_sq = find_last(line, "'")
+    let last_dq = find_last(line, "\"")
+    let qpos = if last_sq >= 0 && last_sq > last_dq { last_sq } else { last_dq }
+    if qpos >= 0 {
+        let after = line[qpos.to_u64() + 1u64..line.len()].lower()
+        for fi in 0..files.len() {
+            let fname = files[fi].name.clone()
+            if after.is_empty() || fname.lower().starts_with(after) || fname.lower().contains(after) {
+                if out.len() < 6u64 {
+                    out.push(fname)
+                }
+            }
+        }
+        if !out.is_empty() {
+            return move out
+        }
+    }
+    // 2. Dotted attribute completion (pd., df., plt., np., sns., sk)
+    let dot = find_last(line, ".")
+    if dot >= 0 {
+        let pref = line[dot.to_u64() + 1u64..line.len()].lower()
+        let before = line[0u64..dot.to_u64()].lower()
+        let pool: Vec<str> = Vec.new()
+        if before.ends_with("pd") || before.ends_with("pandas") {
+            pool.push("read_csv(")
+            pool.push("read_excel(")
+            pool.push("read_json(")
+            pool.push("read_parquet(")
+            pool.push("read_sql(")
+            pool.push("DataFrame(")
+            pool.push("Series(")
+            pool.push("concat(")
+            pool.push("merge(")
+            pool.push("cut(")
+            pool.push("get_dummies(")
+            pool.push("to_datetime(")
+        } else if before.ends_with("plt") {
+            pool.push("plot(")
+            pool.push("scatter(")
+            pool.push("hist(")
+            pool.push("bar(")
+            pool.push("figure(")
+            pool.push("title(")
+            pool.push("xlabel(")
+            pool.push("ylabel(")
+            pool.push("grid(True)")
+            pool.push("legend()")
+            pool.push("show()")
+        } else if before.ends_with("np") || before.ends_with("numpy") {
+            pool.push("array(")
+            pool.push("arange(")
+            pool.push("linspace(")
+            pool.push("zeros(")
+            pool.push("ones(")
+            pool.push("mean(")
+            pool.push("median(")
+            pool.push("std(")
+            pool.push("sqrt(")
+            pool.push("log(")
+        } else {
+            pool.push("head()")
+            pool.push("tail()")
+            pool.push("info()")
+            pool.push("describe()")
+            pool.push("shape")
+            pool.push("columns")
+            pool.push("dtypes")
+            pool.push("isna().sum()")
+            pool.push("dropna()")
+            pool.push("fillna(")
+            pool.push("drop_duplicates()")
+            pool.push("drop(")
+            pool.push("groupby(")
+            pool.push("value_counts()")
+            pool.push("corr()")
+            pool.push("plot(")
+            pool.push("copy()")
+            pool.push("to_csv(")
+            pool.push("iloc[")
+            pool.push("loc[")
+        }
+        for k in 0..pool.len() {
+            let cand = pool[k].clone()
+            if pref.is_empty() || cand.lower().starts_with(pref) {
+                if out.len() < 6u64 {
+                    out.push(cand)
+                }
+            }
+        }
+    }
+    move out
+}
+
+fn apply_completion(line: str, suggestion: str) -> str {
+    let last_sq = find_last(line, "'")
+    let last_dq = find_last(line, "\"")
+    let qpos = if last_sq >= 0 && last_sq > last_dq { last_sq } else { last_dq }
+    if qpos >= 0 {
+        let base = line[0u64..qpos.to_u64() + 1u64]
+        return "$base$suggestion"
+    }
+    let dot = find_last(line, ".")
+    if dot >= 0 {
+        let base = line[0u64..dot.to_u64() + 1u64]
+        return "$base$suggestion"
+    }
+    suggestion.clone()
+}
+
+fn join_lines(lines: Vec<str>) -> str {
+    let out = ""
+    for i in 0..lines.len() {
+        let ln = lines[i].clone()
+        if i == 0u64 {
+            out = ln
+        } else {
+            out = "$out\n$ln"
+        }
+    }
+    out
+}
+
 fn draw(s: LiteState, mut v: ui.View<Msg>) {
     let p = palette_for(s.theme)
     let f_menu = font_ui(12.0, 0u8)
@@ -353,6 +558,7 @@ fn draw(s: LiteState, mut v: ui.View<Msg>) {
     let st_td_even = v.style(ui.Style { bg: .Some(p.surface), pad: ui.Insets.xy(7.0, 4.0) })
     let st_td_odd = v.style(ui.Style { bg: .Some(p.well), pad: ui.Insets.xy(7.0, 4.0) })
     let st_th_txt = v.style(ui.Style { color: .Some(p.ink), font: f_small_b })
+    let st_th_btn = v.style(ui.Style { bg: .Some(p.sidebar), hover_bg: .Some(p.btn_hov), radius: 2.0, color: .Some(p.ink), font: f_small_b, pad: ui.Insets.xy(2.0, 2.0) })
     let st_meta_txt = v.style(ui.Style { color: .Some(p.muted), font: f_mono_sm })
     let st_td_txt = v.style(ui.Style { color: .Some(p.ink), font: f_mono_sm })
     let st_hist_bar = v.style(ui.Style { bg: .Some(p.accent), radius: 1.0 })
@@ -362,6 +568,17 @@ fn draw(s: LiteState, mut v: ui.View<Msg>) {
 
     let tab_idx = if s.active_tab < s.tabs.len() { s.active_tab } else { 0u64 }
     let cur = s.tabs[tab_idx].clone()
+
+    let st_line_num = v.style(ui.Style { color: .Some(p.muted), font: f_mono_sm, pad: ui.Insets.xy(4.0, 2.0) })
+    let st_line_ed = v.style(ui.Style { bg: .Some(p.well), color: .Some(p.ink), font: f_mono, pad: ui.Insets.xy(6.0, 1.0) })
+
+    v.key(ui.KeyIn.Char { ch: 115u32 }, ui.Mods { ctrl: true }, Msg.SaveNotebook)
+    v.key(ui.KeyIn.Char { ch: 114u32 }, ui.Mods { ctrl: true }, Msg.RunAll)
+    v.key(ui.KeyIn.Char { ch: 86u32 }, ui.Mods { ctrl: true, shift: true }, Msg.ToggleVarsPanel)
+    v.key(ui.KeyIn.Char { ch: 118u32 }, ui.Mods { ctrl: true, shift: true }, Msg.ToggleVarsPanel)
+    v.key(ui.KeyIn.Enter, ui.Mods { ctrl: true }, Msg.RunSelected)
+    v.key(ui.KeyIn.Enter, ui.Mods { shift: true }, Msg.RunSelectedAndAdvance)
+    v.key(ui.KeyIn.Enter, ui.Mods { opt: true }, Msg.RunSelectedAndInsertBelow)
 
     v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: st_root }) { mut v =>
         // 1. Top Menu Bar
@@ -395,11 +612,27 @@ fn draw(s: LiteState, mut v: ui.View<Msg>) {
             if s.left_open {
                 v.col("left_sidebar", ui.Box { w: .Fixed(220.0), h: .Fill, gap: 6.0, style: st_sidebar }) { mut v =>
                     if s.left_tab == 0u8 {
-                        v.row("files_hdr", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                        v.row("files_hdr", ui.Box { w: .Fill, gap: 3.0, align: .Center }) { mut v =>
                             v.label_styled("FILES", st_hdr)
                             v.spacer("fh_sp", .Fill, .Fixed(1.0))
+                            v.button_styled("f_nf", "+F", st_mini_btn, Msg.FsStartNew("new_file"))
+                            v.button_styled("f_nd", "+D", st_mini_btn, Msg.FsStartNew("new_dir"))
+                            if !s.fs_clipboard.is_empty() {
+                                v.button_styled("f_pst", "P", st_mini_btn, Msg.FsPaste)
+                            }
                             v.button_styled("f_up", "..", st_mini_btn, Msg.GoParentDir)
                             v.button_styled("f_ref", "R", st_mini_btn, Msg.RefreshFiles)
+                        }
+                        if !s.fs_mode.is_empty() {
+                            v.row("fs_prompt", ui.Box { w: .Fill, gap: 3.0, align: .Center }) { mut v =>
+                                let ph = match s.fs_mode { "new_dir" => "Folder name...", "rename" => "New name...", _ => "File (e.g. a.ipynb)..." }
+                                v.field("fs_name_in", ph, s.fs_input, ui.FieldSpec { w: .Fill, h: .Fixed(24.0), style: st_filter }, { move txt => Msg.FsSetNameInput(txt) })
+                                v.button_styled("fs_ok", "OK", st_mini_btn, Msg.FsConfirm)
+                                v.button_styled("fs_no", "x", st_mini_btn, Msg.FsCancel)
+                            }
+                        }
+                        if !s.fs_note.is_empty() {
+                            v.label_styled(s.fs_note, st_muted)
                         }
                         v.field("file_filter", "Filter files...", s.file_filter, ui.FieldSpec { w: .Fill, h: .Fixed(26.0), style: st_filter }, { move txt => Msg.FilterFiles(txt) })
                         v.scroll("files_scroll", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v =>
@@ -408,7 +641,19 @@ fn draw(s: LiteState, mut v: ui.View<Msg>) {
                                 let show = s.file_filter.is_empty() || ent.name.lower().contains(s.file_filter.lower())
                                 if show {
                                     let lbl = if ent.is_dir { "[D] ${ent.name}" } else { ent.name }
-                                    v.button_styled("fe_$fi", lbl, if ent.is_dir { st_file_dir } else { st_file_row }, Msg.OpenDirEntry(fi))
+                                    v.row("fr_$fi", ui.Box { w: .Fill, gap: 2.0, align: .Center }) { mut v =>
+                                        v.button_styled("fe_$fi", lbl, if ent.is_dir { st_file_dir } else { st_file_row }, Msg.OpenDirEntry(fi))
+                                        v.spacer("fsp_$fi", .Fill, .Fixed(1.0))
+                                        v.button_styled("fc_$fi", "C", st_mini_btn, Msg.FsCopy(fi))
+                                        v.button_styled("fn_$fi", "E", st_mini_btn, Msg.FsStartRename(fi))
+                                        let asking_del = match s.fs_del_confirm { .Some(di) => di == fi, .None => false }
+                                        if asking_del {
+                                            v.button_styled("fdy_$fi", "Del?", st_run, Msg.FsConfirmDelete(fi))
+                                            v.button_styled("fdn_$fi", "No", st_mini_btn, Msg.FsCancelDelete)
+                                        } else {
+                                            v.button_styled("fd_$fi", "x", st_mini_btn, Msg.FsDelete(fi))
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -428,9 +673,13 @@ fn draw(s: LiteState, mut v: ui.View<Msg>) {
                         }
                     } else if s.left_tab == 3u8 {
                         v.label_styled("AI ASSISTANT (BYOK)", st_hdr)
-                        let pname = match s.ai_provider { 0u8 => "OpenAI", 1u8 => "OpenRouter", _ => "Gemini" }
+                        let pname = match s.ai_provider { 0u8 => "OpenAI", 1u8 => "OpenRouter", 2u8 => "Gemini", _ => "Custom" }
                         v.button_styled("ai_prov", "Provider: $pname", st_btn, Msg.CycleAiProvider)
-                        v.field("ai_key", "API Key...", s.ai_key, ui.FieldSpec { w: .Fill, h: .Fixed(26.0), style: st_filter }, { move txt => Msg.SetAiKey(txt) })
+                        if s.ai_provider == 3u8 {
+                            v.field("ai_url", "Endpoint URL (OpenAI-compat)...", s.ai_url, ui.FieldSpec { w: .Fill, h: .Fixed(26.0), style: st_filter }, { move txt => Msg.SetAiUrl(txt) })
+                            v.field("ai_model", "Model name (e.g. llama-3.3-70b)...", s.ai_model, ui.FieldSpec { w: .Fill, h: .Fixed(26.0), style: st_filter }, { move txt => Msg.SetAiModel(txt) })
+                        }
+                        v.field("ai_key", if s.ai_provider == 3u8 { "API Key (optional for local)..." } else { "API Key..." }, s.ai_key, ui.FieldSpec { w: .Fill, h: .Fixed(26.0), style: st_filter }, { move txt => Msg.SetAiKey(txt) })
                         v.field("ai_prompt", "Ask about this notebook...", s.ai_prompt, ui.FieldSpec { w: .Fill, h: .Fixed(30.0), style: st_filter }, { move txt => Msg.SetAiPrompt(txt) })
                         v.button_styled("ai_send", "Ask AI", st_run, Msg.SendAiPrompt)
                         v.scroll("ai_reply_scroll", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
@@ -446,7 +695,7 @@ fn draw(s: LiteState, mut v: ui.View<Msg>) {
                         v.button_styled("set_t2", "Creme & Choc", if s.theme == 2u8 { st_run } else { st_btn }, Msg.SetTheme(2u8))
                         v.button_styled("set_t3", "Vibe Coded", if s.theme == 3u8 { st_run } else { st_btn }, Msg.SetTheme(3u8))
                         v.spacer("set_sp", .Fixed(1.0), .Fixed(8.0))
-                        v.label_styled("Version: v0.3.0", st_muted)
+                        v.label_styled("Version: v0.3.1", st_muted)
                         v.label_styled("Mode: Zero-Chromium GPU", st_muted)
                     }
                 }
@@ -459,7 +708,12 @@ fn draw(s: LiteState, mut v: ui.View<Msg>) {
                     for ti in 0..s.tabs.len() {
                         let t = s.tabs[ti].clone()
                         let tlbl = if t.dirty { "${t.title} *" } else { t.title }
-                        v.button_styled("tab_$ti", tlbl, if ti == s.active_tab { st_tab_act } else { st_tab }, Msg.SelectTab(ti))
+                        v.row("tabg_$ti", ui.Box { gap: 1.0, align: .Center }) { mut v =>
+                            v.button_styled("tab_$ti", tlbl, if ti == s.active_tab { st_tab_act } else { st_tab }, Msg.SelectTab(ti))
+                            if s.tabs.len() > 1u64 {
+                                v.button_styled("tabx_$ti", "x", st_mini_btn, Msg.CloseTab(ti))
+                            }
+                        }
                     }
                     v.button_styled("tab_new", "+", st_mini_btn, Msg.NewTab)
                     v.spacer("tb_sp", .Fill, .Fixed(1.0))
@@ -475,6 +729,9 @@ fn draw(s: LiteState, mut v: ui.View<Msg>) {
                     v.button_styled("t_runall", "Run All", st_btn, Msg.RunAll)
                     v.button_styled("t_clear", "Clear", st_btn, Msg.ClearOutputs)
                     v.button_styled("t_rst", "Restart", st_btn, Msg.RestartKernel)
+                    if s.job_active {
+                        v.button_styled("t_stop", "Stop", st_run, Msg.StopJob)
+                    }
                     v.spacer("t_sp", .Fill, .Fixed(1.0))
                     v.label_styled("● ${s.kernel} · ${s.status}", st_kernel_pill)
                     v.button_styled("t_vars", "Vars", st_btn, Msg.ToggleVarsPanel)
@@ -503,55 +760,111 @@ fn draw(s: LiteState, mut v: ui.View<Msg>) {
                                     v.button_styled("${key}_dn", "v", st_mini_btn, Msg.MoveCellDown(i))
                                     v.button_styled("${key}_del", "x", st_mini_btn, Msg.DeleteCell(i))
                                 }
-                                if c.source.contains("\n") {
-                                    v.row("${key}_src", ui.Box { w: .Fill, style: st_editor }) { mut v =>
-                                        v.label_styled(c.source, v.style(ui.Style { color: .Some(p.ink), font: f_mono }))
+                                v.col("${key}_lines", ui.Box { w: .Fill, gap: 0.0, style: st_editor }) { mut v =>
+                                    let lines = c.source.split("\n")
+                                    let nlines = lines.len()
+                                    for li in 0..nlines {
+                                        let ltxt = lines[li].clone()
+                                        let lnum = "${li + 1u64}"
+                                        v.row("${key}_lr_$li", ui.Box { w: .Fill, gap: 2.0, align: .Center }) { mut v =>
+                                            v.label_styled(lnum, st_line_num)
+                                            let sug = if is_sel { compute_completions(ltxt.clone(), s.files.clone()) } else { Vec.new() }
+                                            v.field(
+                                                "${key}_l_$li",
+                                                "",
+                                                ltxt.clone(),
+                                                ui.FieldSpec { w: .Fill, h: .Fixed(22.0), font: .Some(f_mono), style: st_line_ed },
+                                                { move txt => Msg.EditCellLine(i, li, txt) },
+                                            )
+                                            // Most-specific modifiers first so Shift+Enter / Ctrl+Enter / Alt+Enter match before plain Enter
+                                            v.on_key(ui.KeyIn.Enter, ui.Mods { shift: true }, Msg.RunCellAndAdvance(i))
+                                            v.on_key(ui.KeyIn.Enter, ui.Mods { ctrl: true }, Msg.RunCell(i))
+                                            v.on_key(ui.KeyIn.Enter, ui.Mods { opt: true }, Msg.RunCellAndInsertBelow(i))
+                                            v.on_key(ui.KeyIn.Enter, ui.Mods {}, Msg.InsertCellLineAfter(i, li))
+                                            if !sug.is_empty() {
+                                                let first_sug = sug[0].clone()
+                                                v.on_key(ui.KeyIn.Tab, ui.Mods {}, Msg.AcceptCompletion(i, li, first_sug))
+                                            }
+                                            if ltxt.is_empty() && nlines > 1u64 {
+                                                v.on_key(ui.KeyIn.Backspace, ui.Mods {}, Msg.RemoveCellLine(i, li))
+                                            }
+                                            if li > 0u64 {
+                                                v.on_key(ui.KeyIn.Up, ui.Mods {}, Msg.FocusCellLine(i, li - 1u64))
+                                            }
+                                            if li + 1u64 < nlines {
+                                                v.on_key(ui.KeyIn.Down, ui.Mods {}, Msg.FocusCellLine(i, li + 1u64))
+                                            }
+                                        }
+                                        if is_sel {
+                                            let sug_row = compute_completions(ltxt.clone(), s.files.clone())
+                                            if !sug_row.is_empty() {
+                                                v.row("${key}_sug_$li", ui.Box { w: .Fill, gap: 4.0, align: .Center, pad: ui.Insets.xy(22.0, 2.0) }) { mut v =>
+                                                    v.label_styled("Tab:", st_muted)
+                                                    for si in 0..sug_row.len() {
+                                                        let sv = sug_row[si].clone()
+                                                        v.button_styled("${key}_sg_${li}_$si", sv.clone(), st_mini_btn, Msg.AcceptCompletion(i, li, sv))
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
-                                } else {
-                                    v.field(
-                                        "${key}_ed",
-                                        "Enter Python code...",
-                                        c.source,
-                                        ui.FieldSpec { w: .Fill, h: .Fixed(36.0), font: .Some(f_mono), style: st_editor },
-                                        { move txt => Msg.EditCell(i, txt) },
-                                    )
                                 }
                                 if !c.output.is_empty() {
                                     let is_df = !c.is_error && c.output.starts_with("[DataFrame]")
                                     let wr_here = s.wrangler.active && s.wrangler.cell_idx == i
                                     if wr_here {
                                         v.col("${key}_wr", ui.Box { w: .Fill, gap: 6.0, style: st_wr_card }) { mut v =>
-                                            // Action Toolbar
+                                            // Profile Header & View Switcher
                                             v.row("${key}_wr_bar", ui.Box { w: .Fill, gap: 5.0, align: .Center, style: st_wr_bar }) { mut v =>
-                                                v.label_styled("${s.wrangler.var_name}  ${s.wrangler.rows_count} x ${s.wrangler.cols_count} · ${s.wrangler.nulls_count} nulls", st_wr_title)
+                                                v.label_styled("${s.wrangler.var_name}  ${s.wrangler.rows_count}x${s.wrangler.cols_count} · ${s.wrangler.nulls_count} nulls (${s.wrangler.null_pct}%) · ${s.wrangler.dupes_count} dup · ${s.wrangler.mem_mb} MB", st_wr_title)
                                                 v.spacer("${key}_wr_sp", .Fill, .Fixed(1.0))
-                                                v.button_styled("${key}_wr_dna", if s.wrangler.drop_na { "Drop NA*" } else { "Drop NA" }, if s.wrangler.drop_na { st_run } else { st_btn }, Msg.WrangleAction("dropna"))
-                                                v.button_styled("${key}_wr_fna", if s.wrangler.fill_na { "Fill NA*" } else { "Fill NA" }, if s.wrangler.fill_na { st_run } else { st_btn }, Msg.WrangleAction("fillna"))
-                                                v.button_styled("${key}_wr_dup", if s.wrangler.dedup { "Dedup*" } else { "Dedup" }, if s.wrangler.dedup { st_run } else { st_btn }, Msg.WrangleAction("dedup"))
-                                                v.button_styled("${key}_wr_sum", if s.wrangler.show_summary { "Table" } else { "Summary" }, if s.wrangler.show_summary { st_run } else { st_btn }, Msg.WrangleToggleSummary)
+                                                v.button_styled("${key}_wv0", "Grid", if s.wrangler.view_mode == 0u8 { st_run } else { st_btn }, Msg.WrangleSetView(0u8))
+                                                v.button_styled("${key}_wv1", "Stats", if s.wrangler.view_mode == 1u8 { st_run } else { st_btn }, Msg.WrangleSetView(1u8))
+                                                v.button_styled("${key}_wv2", "Corr", if s.wrangler.view_mode == 2u8 { st_run } else { st_btn }, Msg.WrangleSetView(2u8))
+                                                v.button_styled("${key}_wv3", "Code", if s.wrangler.view_mode == 3u8 { st_run } else { st_btn }, Msg.WrangleSetView(3u8))
                                                 v.button_styled("${key}_wr_csv", "Export CSV", st_btn, Msg.WrangleAction("export_csv"))
                                                 v.button_styled("${key}_wr_x", "Close", st_mini_btn, Msg.WrangleClose)
                                             }
-                                            // Filter Input
-                                            v.row("${key}_wr_flt_row", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
-                                                v.field("${key}_wr_flt", "Filter rows (contains text)...", s.wrangler.filter_text, ui.FieldSpec { w: .Fill, h: .Fixed(26.0), style: st_filter }, { move txt => Msg.WrangleFilter(txt) })
+                                            // One-Click Transform Pipeline
+                                            v.row("${key}_wr_xform", ui.Box { w: .Fill, gap: 4.0, align: .Center }) { mut v =>
+                                                v.button_styled("${key}_wr_dna", if s.wrangler.drop_na { "Drop NA*" } else { "Drop NA" }, if s.wrangler.drop_na { st_run } else { st_btn }, Msg.WrangleAction("dropna"))
+                                                v.button_styled("${key}_wr_fna", if s.wrangler.fill_na { "Fill NA*" } else { "Fill NA" }, if s.wrangler.fill_na { st_run } else { st_btn }, Msg.WrangleAction("fillna"))
+                                                v.button_styled("${key}_wr_dup", if s.wrangler.dedup { "Dedup*" } else { "Dedup" }, if s.wrangler.dedup { st_run } else { st_btn }, Msg.WrangleAction("dedup"))
+                                                v.button_styled("${key}_wr_trm", if s.wrangler.trim_ws { "Trim*" } else { "Trim" }, if s.wrangler.trim_ws { st_run } else { st_btn }, Msg.WrangleAction("trim"))
+                                                v.button_styled("${key}_wr_nul", if s.wrangler.nulls_only { "Nulls Only*" } else { "Nulls Only" }, if s.wrangler.nulls_only { st_run } else { st_btn }, Msg.WrangleAction("nulls_only"))
+                                                v.button_styled("${key}_wr_rst", "Reset", st_mini_btn, Msg.WrangleAction("reset"))
+                                                v.spacer("${key}_wr_xsp", .Fixed(6.0), .Fixed(1.0))
+                                                v.field("${key}_wr_flt", "Filter (text, >5, <100)...", s.wrangler.filter_text, ui.FieldSpec { w: .Fill, h: .Fixed(26.0), style: st_filter }, { move txt => Msg.WrangleFilter(txt) })
                                                 v.button_styled("${key}_wr_apply", "Apply", st_btn, Msg.WrangleAction("refresh"))
                                             }
-                                            if s.wrangler.show_summary {
+                                            if s.wrangler.view_mode == 1u8 {
                                                 v.row("${key}_wr_tbl", ui.Box { w: .Fill, style: st_wr_tbl }) { mut v =>
                                                     v.label_styled(s.wrangler.summary_text, st_out_ink)
+                                                }
+                                            } else if s.wrangler.view_mode == 2u8 {
+                                                v.row("${key}_wr_corr", ui.Box { w: .Fill, style: st_wr_tbl }) { mut v =>
+                                                    v.label_styled(s.wrangler.corr_text, st_out_ink)
+                                                }
+                                            } else if s.wrangler.view_mode == 3u8 {
+                                                v.row("${key}_wr_code", ui.Box { w: .Fill, style: st_wr_tbl }) { mut v =>
+                                                    v.label_styled(s.wrangler.code_text, st_out_ink)
                                                 }
                                             } else if !s.wrangler.col_names.is_empty() {
                                                 let ncols = s.wrangler.col_names.len()
                                                 v.col("${key}_grid", ui.Box { w: .Fill, gap: 1.0, style: st_grid_frame }) { mut v =>
-                                                    // Header Row
+                                                    // Header Row (sortable + dtype + null% + stat + mini-histogram)
                                                     v.row("${key}_gh", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
                                                         for ci in 0..ncols {
                                                             let cname = s.wrangler.col_names[ci].clone()
                                                             let cmeta = if ci < s.wrangler.col_meta.len() { s.wrangler.col_meta[ci].clone() } else { "" }
+                                                            let cstat = if ci < s.wrangler.col_stats.len() { s.wrangler.col_stats[ci].clone() } else { "" }
+                                                            let sort_mark = if s.wrangler.sort_col == cname { if s.wrangler.sort_asc { " ^" } else { " v" } } else { "" }
                                                             v.col("${key}_th_$ci", ui.Box { w: .Fill, gap: 2.0, style: st_th }) { mut v =>
-                                                                v.label_styled(cname, st_th_txt)
+                                                                v.button_styled("${key}_sr_$ci", "$cname$sort_mark", st_th_btn, Msg.WrangleSort(cname.clone()))
                                                                 v.label_styled(cmeta, st_meta_txt)
+                                                                if !cstat.is_empty() {
+                                                                    v.label_styled(cstat, st_meta_txt)
+                                                                }
                                                                 if ci < s.wrangler.col_hists.len() {
                                                                     let bins = s.wrangler.col_hists[ci].clone()
                                                                     v.row("${key}_hg_$ci", ui.Box { w: .Fill, h: .Fixed(22.0), gap: 2.0, align: .End, style: st_hist_bg }) { mut v =>
@@ -565,15 +878,16 @@ fn draw(s: LiteState, mut v: ui.View<Msg>) {
                                                             }
                                                         }
                                                     }
-                                                    // Data Rows (zebra striped)
+                                                    // Data Rows (zebra striped + NaN highlight)
                                                     for ri in 0..s.wrangler.grid_rows.len() {
                                                         let row_vals = s.wrangler.grid_rows[ri].clone()
                                                         let cell_st = if ri % 2u64 == 0u64 { st_td_even } else { st_td_odd }
                                                         v.row("${key}_gr_$ri", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
                                                             for ci in 0..ncols {
                                                                 let val = if ci < row_vals.len() { row_vals[ci].clone() } else { "" }
-                                                                v.row("${key}_td_${ri}_$ci", ui.Box { w: .Fill, style: cell_st }) { mut v =>
-                                                                    v.label_styled(val, st_td_txt)
+                                                                let is_nan = val == "NaN" || val == "nan" || val == "None" || val.is_empty()
+                                                                v.row("${key}_td_${ri}_$ci", ui.Box { w: .Fill, style: if is_nan { st_out_err } else { cell_st } }) { mut v =>
+                                                                    v.label_styled(if is_nan { "NaN" } else { val }, if is_nan { st_err_ink } else { st_td_txt })
                                                                 }
                                                             }
                                                         }
@@ -584,13 +898,15 @@ fn draw(s: LiteState, mut v: ui.View<Msg>) {
                                                     v.label_styled(s.wrangler.table_text, st_out_ink)
                                                 }
                                             }
-                                            // Pagination Footer
-                                            v.row("${key}_wr_ft", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
-                                                v.label_styled("Page ${s.wrangler.page + 1u64} / ${s.wrangler.total_pages}", st_muted)
+                                            // Row & Column Pagination Footer
+                                            v.row("${key}_wr_ft", ui.Box { w: .Fill, gap: 5.0, align: .Center }) { mut v =>
+                                                v.label_styled("Page ${s.wrangler.page + 1u64} / ${s.wrangler.total_pages}  ·  Cols ${s.wrangler.col_offset + 1u64}+", st_muted)
                                                 if !s.wrangler.status_note.is_empty() {
                                                     v.label_styled("  ·  ${s.wrangler.status_note}", st_wr_note)
                                                 }
                                                 v.spacer("${key}_wr_fsp", .Fill, .Fixed(1.0))
+                                                v.button_styled("${key}_wr_cp", "Cols <", st_mini_btn, Msg.WrangleColPage(-7))
+                                                v.button_styled("${key}_wr_cn", "Cols >", st_mini_btn, Msg.WrangleColPage(7))
                                                 v.button_styled("${key}_wr_prev", "Prev", st_btn, Msg.WranglePage(-1))
                                                 v.button_styled("${key}_wr_next", "Next", st_btn, Msg.WranglePage(1))
                                             }
@@ -674,35 +990,15 @@ fn fetch_wrangler_page_fast(mut wr: WranglerState) -> bool needs { std.sys.Proce
     true
 }
 
-fn fetch_wrangler_page(tab: TabItem, mut wr: WranglerState, do_export: bool) needs { std.sys.Process } {
-    let setup = ""
-    for i in 0..wr.cell_idx {
-        if i < tab.cells.len() {
-            let c = tab.cells[i].clone()
-            if c.kind == "code" && !c.source.trim().is_empty() {
-                setup = "$setup\n${c.source}\n"
-            }
-        }
-    }
-    let expr = if wr.cell_idx < tab.cells.len() { tab.cells[wr.cell_idx].source.trim() } else { wr.var_name }
-    let flags = "${if wr.drop_na { "1" } else { "0" }}|${if wr.fill_na { "1" } else { "0" }}|${if wr.dedup { "1" } else { "0" }}|${if do_export { "1" } else { "0" }}"
-    let py = "import io,os,sys,contextlib,math\np=sys.argv[1]\nif p: os.chdir(os.path.dirname(os.path.abspath(p)))\nns={'__name__':'__main__'}\ntry:\n  with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):\n    exec(sys.argv[2], ns)\nexcept Exception:\n  pass\ndf=eval(sys.argv[3], ns)\nflt=sys.argv[4].strip().lower()\npg=int(sys.argv[5])\ndrop_na,fill_na,dedup,do_exp=sys.argv[6].split('|')\nif drop_na=='1': df=df.dropna()\nif fill_na=='1':\n  df=df.copy()\n  for col in df.select_dtypes(include='number').columns:\n    df[col]=df[col].fillna(df[col].median())\nif dedup=='1': df=df.drop_duplicates()\nif flt:\n  mask=df.astype(str).apply(lambda r: flt in ' '.join(r.values).lower(), axis=1)\n  df=df[mask]\nr,c=df.shape\nnulls=int(df.isna().sum().sum())\npages=max(1, math.ceil(r/15))\npg=max(0, min(pg, pages-1))\nnote=''\nimport tempfile\ncache_p=os.path.join(tempfile.gettempdir(),'bloody_wr_cache.csv')\ndf.to_csv(cache_p, index=False)\nif do_exp=='1':\n  out_csv='wrangled_export.csv'\n  df.to_csv(out_csv, index=False)\n  note=f'Saved {out_csv} ({r:,} rows)'\nprint(f'<<<CACHE>>>{cache_p}')\nprint(f'<<<META>>>{r}|{c}|{nulls}|{pg}|{pages}|{note}')\ncols=list(df.columns)[:7]\nprint('<<<COLS>>>'+'<<<SEP>>>'.join(str(col)[:16] for col in cols))\nprint('<<<CMETA>>>'+'<<<SEP>>>'.join(f'{str(df[col].dtype)} · {int(df[col].isna().sum())}n' for col in cols))\nhists=[]\nfor col in cols:\n  s=df[col].dropna()\n  if len(s)==0:\n    hists.append('2,2,2,2,2,2,2,2')\n  elif str(df[col].dtype).startswith(('int','float','uint')):\n    lo,hi=float(s.min()),float(s.max())\n    if hi<=lo:\n      hists.append('2,2,2,20,2,2,2,2')\n    else:\n      cnts=[0]*8\n      for val in s:\n        idx=int((float(val)-lo)/(hi-lo)*7.999)\n        cnts[max(0,min(7,idx))]+=1\n      mx=max(cnts) or 1\n      hists.append(','.join(str(max(2,int(x/mx*20))) for x in cnts))\n  else:\n    vc=s.astype(str).value_counts().head(8).tolist()\n    mx=max(vc) or 1\n    vals=[max(2,int(x/mx*20)) for x in vc]\n    while len(vals)<8: vals.append(2)\n    hists.append(','.join(str(v) for v in vals))\nprint('<<<CHIST>>>'+'<<<SEP>>>'.join(hists))\nslice_df=df.iloc[pg*15:(pg+1)*15]\nfor _,row in slice_df.iterrows():\n  vals=[]\n  for col in cols:\n    v=row[col]\n    s='NaN' if v!=v else str(v)\n    vals.append(s[:14])\n  print('<<<ROW>>>'+'<<<SEP>>>'.join(vals))\nsum_txt=df.describe(include='all').round(3).to_string(max_cols=7, max_colwidth=14)\nprint('<<<SUM>>>'+sum_txt.replace('\\n','<<<NL>>>'))\n"
-    let cmd = std.sys.command("python")
-    cmd.args.push("-c")
-    cmd.args.push(py)
-    cmd.args.push(tab.path.clone())
-    cmd.args.push(setup)
-    cmd.args.push(expr)
-    cmd.args.push(wr.filter_text.clone())
-    cmd.args.push("${wr.page}")
-    cmd.args.push(flags)
+fn apply_wrangler_output(mut wr: WranglerState, text: str) {
     wr.col_names = Vec.new()
     wr.col_meta = Vec.new()
+    wr.col_stats = Vec.new()
     wr.col_hists = Vec.new()
     wr.grid_rows = Vec.new()
+    let saw_meta = false
     try {
-        let out = std.sys.Process.run(cmd)?
-        for line in out.stdout.split("\n") {
+        for line in text.split("\n") {
             if line.starts_with("<<<META>>>") {
                 let m = line.replace("<<<META>>>", "").split("|")
                 if m.len() >= 6u64 {
@@ -712,6 +1008,12 @@ fn fetch_wrangler_page(tab: TabItem, mut wr: WranglerState, do_export: bool) nee
                     wr.page = m[3].trim().parse_u64()?
                     wr.total_pages = m[4].trim().parse_u64()?
                     wr.status_note = m[5].trim()
+                    if m.len() >= 9u64 {
+                        wr.dupes_count = m[6].trim().parse_u64()?
+                        wr.mem_mb = m[7].trim()
+                        wr.null_pct = m[8].trim()
+                    }
+                    saw_meta = true
                 }
             } else if line.starts_with("<<<CACHE>>>") {
                 wr.cache_path = line.replace("<<<CACHE>>>", "").trim()
@@ -723,6 +1025,14 @@ fn fetch_wrangler_page(tab: TabItem, mut wr: WranglerState, do_export: bool) nee
                 for cmeta in line.replace("<<<CMETA>>>", "").split("<<<SEP>>>") {
                     wr.col_meta.push(cmeta.trim())
                 }
+            } else if line.starts_with("<<<CSTAT>>>") {
+                for cstat in line.replace("<<<CSTAT>>>", "").split("<<<SEP>>>") {
+                    wr.col_stats.push(cstat.trim())
+                }
+            } else if line.starts_with("<<<CORR>>>") {
+                wr.corr_text = line.replace("<<<CORR>>>", "").replace("<<<NL>>>", "\n").trim()
+            } else if line.starts_with("<<<CODE>>>") {
+                wr.code_text = line.replace("<<<CODE>>>", "").replace("<<<NL>>>", "\n").trim()
             } else if line.starts_with("<<<CHIST>>>") {
                 for hs in line.replace("<<<CHIST>>>", "").split("<<<SEP>>>") {
                     let bins: Vec<u64> = Vec.new()
@@ -742,6 +1052,127 @@ fn fetch_wrangler_page(tab: TabItem, mut wr: WranglerState, do_export: bool) nee
                 wr.summary_text = line.replace("<<<SUM>>>", "").replace("<<<NL>>>", "\n").trim()
             }
         }
+    } catch {
+        _ => {
+            wr.status_note = "Failed to parse grid"
+            wr.table_text = ""
+        },
+    }
+    if !saw_meta {
+        let err = text.replace("<<<BJ_ERR>>>", "").trim()
+        if err.is_empty() {
+            wr.status_note = "No DataFrame returned"
+            wr.table_text = "No DataFrame output for this cell."
+        } else {
+            wr.status_note = "Error loading DataFrame"
+            wr.table_text = err
+        }
+    } else if !wr.col_names.is_empty() {
+        wr.table_text = ""
+    }
+}
+
+fn apply_run_all_output(mut tab: TabItem, text: str) -> str {
+    let vars_summary = "No user variables."
+    try {
+        for line in text.split("\n") {
+            if line.starts_with("<<<BJ_VARS>>>") {
+                let vbody = line.replace("<<<BJ_VARS>>>", "").replace("<<<NL>>>", "\n").trim()
+                if !vbody.is_empty() {
+                    vars_summary = vbody
+                }
+            } else if line.starts_with("<<<BJ_RES>>>") {
+                let body = line.replace("<<<BJ_RES>>>", "")
+                let is_err = body.contains("<<<E>>>")
+                let parts = if is_err { body.split("<<<E>>>") } else { body.split("<<<O>>>") }
+                if parts.len() >= 2u64 {
+                    let idx = parts[0].trim().parse_u64()?
+                    if idx < tab.cells.len() {
+                        let old = tab.cells[idx].clone()
+                        let ec = tab.next_exec
+                        tab.next_exec = ec + 1
+                        let txt = parts[1].replace("<<<NL>>>", "\n").trim()
+                        tab.cells[idx] = NativeCell {
+                            exec_count: .Some(ec),
+                            output: txt,
+                            is_error: is_err,
+                            ..old
+                        }
+                    }
+                }
+            }
+        }
+    } catch {
+        _ => {},
+    }
+    vars_summary
+}
+
+// Launch a detached Python worker that runs `worker_py` with `args`, writes its stdout
+// to `out_path`, and atomically creates `done_path` when complete. Returns immediately
+// so the Win32/GUI message loop never blocks or shows "(Not Responding)".
+fn spawn_bg_python(worker_py: str, a1: str, a2: str, a3: str, a4: str, a5: str, a6: str, seq: u64, temp_dir: str) -> (str, str) needs { std.sys.Process } {
+    let opath = if !temp_dir.is_empty() { std.path.join(temp_dir, "bloody_job_${seq}.out") } else { "" }
+    let dpath = if !temp_dir.is_empty() { std.path.join(temp_dir, "bloody_job_${seq}.done") } else { "" }
+    let launcher = "import os,sys,subprocess,tempfile\nd=tempfile.gettempdir()\nseq=sys.argv[1]\nwpath=os.path.join(d,f'bloody_job_{seq}_w.py')\nopath=os.path.join(d,f'bloody_job_{seq}.out')\ndpath=os.path.join(d,f'bloody_job_{seq}.done')\nfor p in (opath,dpath):\n  try: os.remove(p)\n  except OSError: pass\nwith open(wpath,'w',encoding='utf-8') as f: f.write(sys.argv[2])\narg_paths=[]\nfor i,val in enumerate(sys.argv[3:]):\n  ap=os.path.join(d,f'bloody_job_{seq}_a{i}.txt')\n  with open(ap,'w',encoding='utf-8') as f: f.write(val)\n  arg_paths.append(ap)\nwrap=os.path.join(d,f'bloody_job_{seq}_run.py')\nwrap_lines=[\n  'import os,subprocess,sys,traceback',\n  'rc=1',\n  'txt=\"\"',\n  'try:',\n  '  env=os.environ.copy()',\n  '  env[\"MPLBACKEND\"]=\"Agg\"',\n  '  args=[open(p,\"r\",encoding=\"utf-8\").read() for p in sys.argv[4:]]',\n  '  kw={\"stdout\":subprocess.PIPE,\"stderr\":subprocess.PIPE,\"text\":True,\"encoding\":\"utf-8\",\"errors\":\"replace\",\"env\":env}',\n  '  if os.name==\"nt\": kw[\"creationflags\"]=0x08000000',\n  '  r=subprocess.run([sys.executable,sys.argv[1],*args],**kw)',\n  '  rc=r.returncode',\n  '  txt=r.stdout',\n  '  if rc!=0 and not txt.strip(): txt=\"<<<BJ_ERR>>>\"+r.stderr',\n  '  elif rc!=0 and r.stderr: txt=txt+chr(10)+\"<<<BJ_ERR>>>\"+r.stderr',\n  'except Exception:',\n  '  txt=\"<<<BJ_ERR>>>\"+traceback.format_exc()',\n  'finally:',\n  '  try:',\n  '    with open(sys.argv[2],\"w\",encoding=\"utf-8\") as f: f.write(txt)',\n  '  finally:',\n  '    with open(sys.argv[3],\"w\",encoding=\"utf-8\") as f: f.write(str(rc))',\n]\nwith open(wrap,'w',encoding='utf-8') as f: f.write(chr(10).join(wrap_lines)+chr(10))\nkw={'stdin':subprocess.DEVNULL,'stdout':subprocess.DEVNULL,'stderr':subprocess.DEVNULL}\npy_exe=sys.executable\nif os.name=='nt':\n  kw['creationflags']=0x08000000\n  pw=os.path.join(os.path.dirname(py_exe),'pythonw.exe')\n  if os.path.isfile(pw): py_exe=pw\nelse: kw['start_new_session']=True\nsubprocess.Popen([py_exe,wrap,wpath,opath,dpath,*arg_paths],**kw)\n"
+    let cmd = std.sys.command("pythonw")
+    cmd.args.push("-c")
+    cmd.args.push(launcher)
+    cmd.args.push("$seq")
+    cmd.args.push(worker_py.clone())
+    cmd.args.push(a1.clone())
+    cmd.args.push(a2.clone())
+    cmd.args.push(a3.clone())
+    cmd.args.push(a4.clone())
+    cmd.args.push(a5.clone())
+    cmd.args.push(a6.clone())
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        if !dpath.is_empty() {
+            return (opath, dpath)
+        }
+    } catch {
+        _ => {},
+    }
+    ("", "")
+}
+
+fn wrangler_worker_py() -> str {
+    "import io,os,sys,contextlib,math,tempfile,re\nos.environ['MPLBACKEND']='Agg'\ntry:\n  import matplotlib as _bj_mpl\n  _bj_mpl.use('Agg',force=True)\n  import matplotlib.pyplot as _bj_plt\n  _bj_plt.show=lambda *a,**k: None\nexcept Exception:\n  _bj_plt=None\np=sys.argv[1]\nif p: os.chdir(os.path.dirname(os.path.abspath(p)))\nns={'__name__':'__main__'}\nfor chunk in sys.argv[2].split('<<<BJ_CELL>>>'):\n  if not chunk.strip(): continue\n  try:\n    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):\n      exec(chunk, ns)\n  except Exception:\n    pass\nif _bj_plt is not None:\n  try: _bj_plt.close('all')\n  except Exception: pass\ntry:\n  df=eval(sys.argv[3], ns)\nexcept Exception as e:\n  print(f'<<<META>>>0|0|0|0|1|{type(e).__name__}: {e}|0|0.0|0.0')\n  sys.exit(0)\nif not (hasattr(df,'shape') and hasattr(df,'columns') and hasattr(df,'iloc')):\n  print(f'<<<META>>>0|0|0|0|1|Not a DataFrame ({type(df).__name__})|0|0.0|0.0')\n  sys.exit(0)\nflt=sys.argv[4].strip()\npg=int(sys.argv[5])\nfparts=sys.argv[6].split('|')\ndrop_na=fparts[0] if len(fparts)>0 else '0'\nfill_na=fparts[1] if len(fparts)>1 else '0'\ndedup=fparts[2] if len(fparts)>2 else '0'\ndo_exp=fparts[3] if len(fparts)>3 else '0'\ntrim_ws=fparts[4] if len(fparts)>4 else '0'\nnulls_only=fparts[5] if len(fparts)>5 else '0'\nsort_col=fparts[6] if len(fparts)>6 else ''\nsort_asc=(fparts[7]=='1') if len(fparts)>7 else True\ncol_off=int(fparts[8]) if len(fparts)>8 and fparts[8].isdigit() else 0\ncode_lines=['# Reproducible Data Wrangler Pipeline (generated by Bloody Jupyter)', f'df_w = {sys.argv[3]}.copy()']\nif trim_ws=='1':\n  df=df.copy()\n  for col in df.select_dtypes(include='object').columns:\n    df[col]=df[col].apply(lambda x: x.strip() if isinstance(x,str) else x)\n  code_lines.append('for c in df_w.select_dtypes(include=\"object\").columns: df_w[c] = df_w[c].str.strip()')\nif drop_na=='1':\n  df=df.dropna()\n  code_lines.append('df_w = df_w.dropna()')\nif fill_na=='1':\n  df=df.copy()\n  for col in df.select_dtypes(include='number').columns:\n    df[col]=df[col].fillna(df[col].median())\n  for col in df.select_dtypes(exclude='number').columns:\n    m=df[col].mode()\n    if len(m)>0: df[col]=df[col].fillna(m.iloc[0])\n  code_lines.append('for c in df_w.select_dtypes(include=\"number\").columns: df_w[c] = df_w[c].fillna(df_w[c].median())')\n  code_lines.append('for c in df_w.select_dtypes(exclude=\"number\").columns: df_w[c] = df_w[c].fillna(df_w[c].mode().iloc[0])')\nif dedup=='1':\n  df=df.drop_duplicates()\n  code_lines.append('df_w = df_w.drop_duplicates()')\nif nulls_only=='1':\n  df=df[df.isna().any(axis=1)]\n  code_lines.append('df_w = df_w[df_w.isna().any(axis=1)]')\nif flt:\n  m_num=re.match(r'^([<>]=?|=)\\s*(-?\\d+(?:\\.\\d+)?)$',flt)\n  if m_num:\n    op,val=m_num.group(1),float(m_num.group(2))\n    num_cols=df.select_dtypes(include='number').columns\n    if len(num_cols)>0:\n      if op=='>': df=df[(df[num_cols]>val).any(axis=1)]\n      elif op=='>=': df=df[(df[num_cols]>=val).any(axis=1)]\n      elif op=='<': df=df[(df[num_cols]<val).any(axis=1)]\n      elif op=='<=': df=df[(df[num_cols]<=val).any(axis=1)]\n      else: df=df[(df[num_cols]==val).any(axis=1)]\n    code_lines.append(f'# Numeric filter: {flt}')\n  else:\n    fl=flt.lower()\n    mask=df.astype(str).apply(lambda r: fl in ' '.join(r.values).lower(), axis=1)\n    df=df[mask]\n    code_lines.append(f'df_w = df_w[df_w.astype(str).apply(lambda r: {flt!r}.lower() in \" \".join(r.values).lower(), axis=1)]')\nif sort_col and sort_col in df.columns:\n  df=df.sort_values(by=sort_col,ascending=sort_asc,na_position='last')\n  code_lines.append(f'df_w = df_w.sort_values(by={sort_col!r}, ascending={sort_asc})')\nr,c=df.shape\nnulls=int(df.isna().sum().sum())\nnull_pct=f'{(nulls/(r*c)*100.0):.1f}' if r*c>0 else '0.0'\ndupes=int(df.duplicated().sum()) if r>0 else 0\nmem_mb=f'{(df.memory_usage(deep=True).sum()/(1024*1024)):.2f}'\npages=max(1, math.ceil(r/15))\npg=max(0, min(pg, pages-1))\ncol_off=max(0, min(col_off, max(0, c-7)))\nnote=''\ncache_p=os.path.join(tempfile.gettempdir(),'bloody_wr_cache.csv')\ndf.to_csv(cache_p, index=False)\nif do_exp=='1':\n  out_csv='wrangled_export.csv'\n  df.to_csv(out_csv, index=False)\n  note=f'Saved {out_csv} ({r:,} rows)'\n  code_lines.append('df_w.to_csv(\"wrangled_export.csv\", index=False)')\nprint(f'<<<CACHE>>>{cache_p}')\nprint(f'<<<META>>>{r}|{c}|{nulls}|{pg}|{pages}|{note}|{dupes}|{mem_mb}|{null_pct}')\ncols=list(df.columns)[col_off:col_off+7]\nprint('<<<COLS>>>'+'<<<SEP>>>'.join(str(col)[:16] for col in cols))\nprint('<<<CMETA>>>'+'<<<SEP>>>'.join(f'{str(df[col].dtype)} · {int(df[col].isna().sum())}n ({(df[col].isna().mean()*100):.0f}%)' if r>0 else str(df[col].dtype) for col in cols))\nstats=[]\nhists=[]\nfor col in cols:\n  s=df[col].dropna()\n  if len(s)==0:\n    stats.append('all null')\n    hists.append('2,2,2,2,2,2,2,2')\n  elif str(df[col].dtype).startswith(('int','float','uint')):\n    lo,hi=float(s.min()),float(s.max())\n    stats.append(f'{lo:.3g}..{hi:.3g}')\n    if hi<=lo:\n      hists.append('2,2,2,20,2,2,2,2')\n    else:\n      cnts=[0]*8\n      for val in s:\n        idx=int((float(val)-lo)/(hi-lo)*7.999)\n        cnts[max(0,min(7,idx))]+=1\n      mx=max(cnts) or 1\n      hists.append(','.join(str(max(2,int(x/mx*20))) for x in cnts))\n  else:\n    stats.append(f'{s.nunique()} uniq')\n    vc=s.astype(str).value_counts().head(8).tolist()\n    mx=max(vc) or 1\n    vals=[max(2,int(x/mx*20)) for x in vc]\n    while len(vals)<8: vals.append(2)\n    hists.append(','.join(str(v) for v in vals))\nprint('<<<CSTAT>>>'+'<<<SEP>>>'.join(stats))\nprint('<<<CHIST>>>'+'<<<SEP>>>'.join(hists))\nslice_df=df.iloc[pg*15:(pg+1)*15]\nfor _,row in slice_df.iterrows():\n  vals=[]\n  for col in cols:\n    v=row[col]\n    s='NaN' if v!=v else str(v)\n    vals.append(s[:14])\n  print('<<<ROW>>>'+'<<<SEP>>>'.join(vals))\nsum_txt=df.describe(include='all').round(3).to_string(max_cols=7, max_colwidth=14)\nprint('<<<SUM>>>'+sum_txt.replace('\\n','<<<NL>>>'))\nnum_df=df.select_dtypes(include='number')\nif num_df.shape[1]>=2:\n  corr=num_df.corr()\n  pairs=[]\n  nc=list(corr.columns)\n  for i in range(len(nc)):\n    for j in range(i+1,len(nc)):\n      val=corr.iloc[i,j]\n      if val==val: pairs.append((abs(val),val,nc[i],nc[j]))\n  pairs.sort(reverse=True)\n  clines=['Top Correlated Column Pairs (Pearson r):','-'*50]\n  for _,rv,a,b in pairs[:14]:\n    clines.append(f'{a:<18} <-> {b:<18}  r = {rv:+.3f}')\n  print('<<<CORR>>>'+'<<<NL>>>'.join(clines))\nelse:\n  print('<<<CORR>>>Need at least 2 numeric columns for correlation.')\nprint('<<<CODE>>>'+'<<<NL>>>'.join(code_lines))\n"
+}
+
+fn run_all_worker_py() -> str {
+    "import ast,io,os,sys,contextlib,traceback,tempfile\nos.environ['MPLBACKEND']='Agg'\ntry:\n  import matplotlib as _bj_mpl\n  _bj_mpl.use('Agg',force=True)\n  import matplotlib.pyplot as _bj_plt\n  _bj_plt.show=lambda *a,**k: None\nexcept Exception:\n  _bj_plt=None\np=sys.argv[1]\nif p: os.chdir(os.path.dirname(os.path.abspath(p)))\ncells=sys.argv[2].split('<<<BJ_CELL>>>')\nns={'__name__':'__main__'}\ndef fmt_val(v):\n  if hasattr(v,'shape') and hasattr(v,'columns') and hasattr(v,'head'):\n    rows,cols=v.shape\n    nulls=int(v.isna().sum().sum()) if hasattr(v,'isna') else 0\n    hdr=f'[DataFrame] {rows:,} rows x {cols} cols | {nulls} nulls'\n    dtypes=' | '.join(f'{c}:{str(v[c].dtype)}' for c in list(v.columns)[:8])\n    body=v.head(12).to_string(max_cols=8,max_colwidth=18)\n    return hdr+'\\n'+dtypes+'\\n'+'-'*64+'\\n'+body\n  return repr(v)\ndef flush_figs(ci):\n  notes=[]\n  if _bj_plt is not None:\n    for fn in list(_bj_plt.get_fignums()):\n      fp=os.path.join(tempfile.gettempdir(),f'bloody_fig_c{ci}_f{fn}.png')\n      try:\n        _bj_plt.figure(fn).savefig(fp,dpi=100,bbox_inches='tight')\n        notes.append(f'[Figure {fn} saved: {fp} — use Normal mode for inline plots]')\n      except Exception:\n        notes.append(f'[Figure {fn} suppressed in Lite mode]')\n      try: _bj_plt.close(fn)\n      except Exception: pass\n  return notes\nfor i,code in enumerate(cells):\n  if not code.strip():\n    continue\n  buf=io.StringIO()\n  err=''\n  res_txt=''\n  try:\n    tree=ast.parse(code,mode='exec')\n    with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):\n      if tree.body and isinstance(tree.body[-1], ast.Expr):\n        last=tree.body.pop()\n        if tree.body:\n          exec(compile(tree,'<cell>','exec'), ns)\n        val=eval(compile(ast.Expression(last.value),'<cell>','eval'), ns)\n        if val is not None:\n          res_txt=fmt_val(val)\n      else:\n        exec(compile(tree,'<cell>','exec'), ns)\n  except Exception:\n    err=traceback.format_exc()\n  fig_notes=flush_figs(i)\n  if err:\n    print('<<<BJ_RES>>>'+str(i)+'<<<E>>>'+err.replace('\\n','<<<NL>>>'))\n  else:\n    parts=[x for x in (buf.getvalue().strip(),res_txt.strip(),'\\n'.join(fig_notes).strip()) if x]\n    out='\\n'.join(parts)\n    print('<<<BJ_RES>>>'+str(i)+'<<<O>>>'+out.replace('\\n','<<<NL>>>'))\nvlines=[]\nfor k,v in ns.items():\n  if k.startswith('_'): continue\n  t=type(v).__name__\n  if t in ('module','function','type','builtin_function_or_method'): continue\n  shp=f'{v.shape[0]}x{v.shape[1]}' if hasattr(v,'shape') and len(getattr(v,'shape',()))==2 else (str(v.shape) if hasattr(v,'shape') else (str(len(v)) if hasattr(v,'__len__') and not isinstance(v,(str,bytes)) else '-'))\n  vlines.append(f'{k:<16} {t:<12} {shp}')\nprint('<<<BJ_VARS>>>'+'<<<NL>>>'.join(vlines[:25]))\n"
+}
+
+fn run_cell_worker_py() -> str {
+    "import ast,io,os,sys,contextlib,traceback,tempfile\nos.environ['MPLBACKEND']='Agg'\ntry:\n  import matplotlib as _bj_mpl\n  _bj_mpl.use('Agg',force=True)\n  import matplotlib.pyplot as _bj_plt\n  _bj_plt.show=lambda *a,**k: None\nexcept Exception:\n  _bj_plt=None\np=sys.argv[1]\nif p: os.chdir(os.path.dirname(os.path.abspath(p)))\nns={'__name__':'__main__'}\ndef fmt_val(v):\n  if hasattr(v,'shape') and hasattr(v,'columns') and hasattr(v,'head'):\n    rows,cols=v.shape\n    nulls=int(v.isna().sum().sum()) if hasattr(v,'isna') else 0\n    hdr=f'[DataFrame] {rows:,} rows x {cols} cols | {nulls} nulls'\n    dtypes=' | '.join(f'{c}:{str(v[c].dtype)}' for c in list(v.columns)[:8])\n    body=v.head(12).to_string(max_cols=8,max_colwidth=18)\n    return hdr+'\\n'+dtypes+'\\n'+'-'*64+'\\n'+body\n  return repr(v)\ntry:\n  with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):\n    exec(sys.argv[2], ns)\nexcept Exception:\n  pass\nif _bj_plt is not None:\n  try: _bj_plt.close('all')\n  except Exception: pass\nbuf=io.StringIO()\nres_txt=''\ntry:\n  tree=ast.parse(sys.argv[3],mode='exec')\n  with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):\n    if tree.body and isinstance(tree.body[-1], ast.Expr):\n      last=tree.body.pop()\n      if tree.body:\n        exec(compile(tree,'<cell>','exec'), ns)\n      val=eval(compile(ast.Expression(last.value),'<cell>','eval'), ns)\n      if val is not None:\n        res_txt=fmt_val(val)\n    else:\n      exec(compile(tree,'<cell>','exec'), ns)\nexcept Exception:\n  traceback.print_exc()\n  sys.exit(1)\nfig_notes=[]\nif _bj_plt is not None:\n  for fn in list(_bj_plt.get_fignums()):\n    fp=os.path.join(tempfile.gettempdir(),f'bloody_fig_single_f{fn}.png')\n    try:\n      _bj_plt.figure(fn).savefig(fp,dpi=100,bbox_inches='tight')\n      fig_notes.append(f'[Figure {fn} saved: {fp} — use Normal mode for inline plots]')\n    except Exception:\n      fig_notes.append(f'[Figure {fn} suppressed in Lite mode]')\n    try: _bj_plt.close(fn)\n    except Exception: pass\nparts=[x for x in (buf.getvalue().strip(),res_txt.strip(),'\\n'.join(fig_notes).strip()) if x]\nprint('\\n'.join(parts))\n"
+}
+
+fn fetch_wrangler_page(tab: TabItem, mut wr: WranglerState, do_export: bool) needs { std.sys.Process } {
+    let setup = ""
+    for i in 0..wr.cell_idx {
+        if i < tab.cells.len() {
+            let c = tab.cells[i].clone()
+            if c.kind == "code" && !c.source.trim().is_empty() {
+                setup = "$setup\n${c.source}\n"
+            }
+        }
+    }
+    let expr = if wr.cell_idx < tab.cells.len() { tab.cells[wr.cell_idx].source.trim() } else { wr.var_name }
+    let flags = "${if wr.drop_na { "1" } else { "0" }}|${if wr.fill_na { "1" } else { "0" }}|${if wr.dedup { "1" } else { "0" }}|${if do_export { "1" } else { "0" }}"
+    let cmd = std.sys.command("python")
+    cmd.args.push("-c")
+    cmd.args.push(wrangler_worker_py())
+    cmd.args.push(tab.path.clone())
+    cmd.args.push(setup)
+    cmd.args.push(expr)
+    cmd.args.push(wr.filter_text.clone())
+    cmd.args.push("${wr.page}")
+    cmd.args.push(flags)
+    try {
+        let out = std.sys.Process.run(cmd)?
+        apply_wrangler_output(mut wr, out.stdout)
     } catch {
         _ => { wr.status_note = "Failed to load grid" },
     }
@@ -927,7 +1358,7 @@ fn load_ipynb_via_python(path: str) -> Vec<NativeCell> needs { std.sys.Process }
     move cells
 }
 
-fn handle_msg(mut s: LiteState, move msg: Msg) needs { std.sys.Process } {
+fn handle_msg(mut s: LiteState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Process, std.sys.Fs } {
     let ti = if s.active_tab < s.tabs.len() { s.active_tab } else { 0u64 }
     match move msg {
         Msg.SelectCell(idx) => {
@@ -940,6 +1371,121 @@ fn handle_msg(mut s: LiteState, move msg: Msg) needs { std.sys.Process } {
                 let old = s.tabs[ti].cells[idx].clone()
                 s.tabs[ti].cells[idx] = NativeCell { source: txt, ..old }
                 s.tabs[ti].dirty = true
+            }
+        },
+        Msg.EditCellLine(idx, li, txt) => {
+            if idx < s.tabs[ti].cells.len() {
+                let old = s.tabs[ti].cells[idx].clone()
+                let lines = old.source.split("\n")
+                if li < lines.len() {
+                    lines[li] = txt
+                    s.tabs[ti].cells[idx] = NativeCell { source: join_lines(lines), ..old }
+                    s.tabs[ti].selected = idx
+                    s.tabs[ti].dirty = true
+                }
+            }
+        },
+        Msg.InsertCellLineAfter(idx, li) => {
+            if idx < s.tabs[ti].cells.len() {
+                let old = s.tabs[ti].cells[idx].clone()
+                let lines = old.source.split("\n")
+                let next: Vec<str> = Vec.new()
+                for k in 0..lines.len() {
+                    next.push(lines[k].clone())
+                    if k == li {
+                        next.push("")
+                    }
+                }
+                if next.is_empty() {
+                    next.push("")
+                }
+                s.tabs[ti].cells[idx] = NativeCell { source: join_lines(next), ..old }
+                s.tabs[ti].selected = idx
+                s.tabs[ti].dirty = true
+                cmds.focus(cell_line_id(idx, li + 1u64))
+            }
+        },
+        Msg.RemoveCellLine(idx, li) => {
+            if idx < s.tabs[ti].cells.len() {
+                let old = s.tabs[ti].cells[idx].clone()
+                let lines = old.source.split("\n")
+                if lines.len() > 1u64 && li < lines.len() {
+                    let next: Vec<str> = Vec.new()
+                    for k in 0..lines.len() {
+                        if k != li {
+                            next.push(lines[k].clone())
+                        }
+                    }
+                    s.tabs[ti].cells[idx] = NativeCell { source: join_lines(next), ..old }
+                    s.tabs[ti].dirty = true
+                    let target_li = if li > 0u64 { li - 1u64 } else { 0u64 }
+                    cmds.focus(cell_line_id(idx, target_li))
+                }
+            }
+        },
+        Msg.FocusCellLine(idx, li) => {
+            if idx < s.tabs[ti].cells.len() {
+                s.tabs[ti].selected = idx
+                cmds.focus(cell_line_id(idx, li))
+            }
+        },
+        Msg.RunCellAndAdvance(idx) => {
+            if idx < s.tabs[ti].cells.len() {
+                cmds.send(Msg.RunCell(idx))
+                if idx + 1u64 < s.tabs[ti].cells.len() {
+                    s.tabs[ti].selected = idx + 1u64
+                    cmds.focus(cell_line_id(idx + 1u64, 0u64))
+                } else {
+                    let new_idx = s.tabs[ti].cells.len()
+                    s.tabs[ti].cells.push(NativeCell {
+                        id: "cell-$new_idx",
+                        kind: "code",
+                        source: "",
+                        output: "",
+                        is_error: false,
+                        exec_count: .None,
+                    })
+                    s.tabs[ti].selected = new_idx
+                    s.tabs[ti].dirty = true
+                    cmds.focus(cell_line_id(new_idx, 0u64))
+                }
+            }
+        },
+        Msg.RunCellAndInsertBelow(idx) => {
+            if idx < s.tabs[ti].cells.len() {
+                cmds.send(Msg.RunCell(idx))
+                let next: Vec<NativeCell> = Vec.new()
+                let insert_at = idx + 1u64
+                for k in 0..s.tabs[ti].cells.len() {
+                    next.push(s.tabs[ti].cells[k].clone())
+                    if k == idx {
+                        next.push(NativeCell {
+                            id: "cell-${s.tabs[ti].cells.len()}",
+                            kind: "code",
+                            source: "",
+                            output: "",
+                            is_error: false,
+                            exec_count: .None,
+                        })
+                    }
+                }
+                s.tabs[ti].cells = move next
+                s.tabs[ti].selected = insert_at
+                s.tabs[ti].dirty = true
+                cmds.focus(cell_line_id(insert_at, 0u64))
+            }
+        },
+        Msg.AcceptCompletion(idx, li, suggestion) => {
+            if idx < s.tabs[ti].cells.len() {
+                let old = s.tabs[ti].cells[idx].clone()
+                let lines = old.source.split("\n")
+                if li < lines.len() {
+                    lines[li] = apply_completion(lines[li].clone(), suggestion)
+                    s.tabs[ti].cells[idx] = NativeCell { source: join_lines(lines), ..old }
+                    s.tabs[ti].selected = idx
+                    s.tabs[ti].dirty = true
+                    cmds.focus(cell_line_id(idx, li))
+                }
             }
         },
         Msg.AddCell(kind) => {
@@ -988,41 +1534,168 @@ fn handle_msg(mut s: LiteState, move msg: Msg) needs { std.sys.Process } {
                 s.tabs[ti].selected = idx + 1u64
             }
         },
+        Msg.RunSelectedAndAdvance => {
+            cmds.send(Msg.RunCellAndAdvance(s.tabs[ti].selected))
+        },
+        Msg.RunSelectedAndInsertBelow => {
+            cmds.send(Msg.RunCellAndInsertBelow(s.tabs[ti].selected))
+        },
         Msg.RunSelected => {
+            if s.job_active {
+                s.status = "Busy — wait for current run"
+                return
+            }
             let idx = s.tabs[ti].selected
             if idx < s.tabs[ti].cells.len() {
-                let old = s.tabs[ti].cells[idx].clone()
+                let setup = ""
+                for i in 0..idx {
+                    let c = s.tabs[ti].cells[i].clone()
+                    if c.kind == "code" && !c.source.trim().is_empty() {
+                        setup = "$setup\n${c.source}\n"
+                    }
+                }
+                let target = s.tabs[ti].cells[idx].source.clone()
                 let ec = s.tabs[ti].next_exec
                 s.tabs[ti].next_exec = ec + 1
-                let (res, is_err) = run_cell_context(s.tabs[ti].cells.clone(), idx, s.tabs[ti].path.clone())
-                s.tabs[ti].cells[idx] = NativeCell {
-                    exec_count: .Some(ec),
-                    output: res,
-                    is_error: is_err,
-                    ..old
+                s.job_seq = s.job_seq + 1u64
+                let (opath, dpath) = spawn_bg_python(run_cell_worker_py(), s.tabs[ti].path.clone(), setup, target, "", "", "", s.job_seq, s.temp_dir.clone())
+                if !dpath.is_empty() {
+                    s.job_active = true
+                    s.job_kind = "run_cell"
+                    s.job_tab = ti
+                    s.job_cell = idx
+                    s.job_exec_count = ec
+                    s.job_result_path = opath
+                    s.job_done_path = dpath
+                    s.status = "Running cell..."
+                    cmds.after(std.time.millis(120i64), Msg.PollJob)
+                } else {
+                    s.status = "Failed to launch worker"
                 }
-                s.status = "Idle"
             }
         },
         Msg.RunCell(idx) => {
+            if s.job_active {
+                s.status = "Busy — wait for current run"
+                return
+            }
             if idx < s.tabs[ti].cells.len() {
                 s.tabs[ti].selected = idx
-                let old = s.tabs[ti].cells[idx].clone()
+                let setup = ""
+                for i in 0..idx {
+                    let c = s.tabs[ti].cells[i].clone()
+                    if c.kind == "code" && !c.source.trim().is_empty() {
+                        setup = "$setup\n${c.source}\n"
+                    }
+                }
+                let target = s.tabs[ti].cells[idx].source.clone()
                 let ec = s.tabs[ti].next_exec
                 s.tabs[ti].next_exec = ec + 1
-                let (res, is_err) = run_cell_context(s.tabs[ti].cells.clone(), idx, s.tabs[ti].path.clone())
-                s.tabs[ti].cells[idx] = NativeCell {
-                    exec_count: .Some(ec),
-                    output: res,
+                s.job_seq = s.job_seq + 1u64
+                let (opath, dpath) = spawn_bg_python(run_cell_worker_py(), s.tabs[ti].path.clone(), setup, target, "", "", "", s.job_seq, s.temp_dir.clone())
+                if !dpath.is_empty() {
+                    s.job_active = true
+                    s.job_kind = "run_cell"
+                    s.job_tab = ti
+                    s.job_cell = idx
+                    s.job_exec_count = ec
+                    s.job_result_path = opath
+                    s.job_done_path = dpath
+                    s.status = "Running cell..."
+                    cmds.after(std.time.millis(120i64), Msg.PollJob)
+                } else {
+                    s.status = "Failed to launch worker"
+                }
+            }
+        },
+        Msg.RunAll => {
+            if s.job_active {
+                s.status = "Busy — wait for current run"
+                return
+            }
+            let payload = ""
+            let sep = "<<<BJ_CELL>>>"
+            for i in 0..s.tabs[ti].cells.len() {
+                let c = s.tabs[ti].cells[i].clone()
+                let src = if c.kind == "code" { c.source } else { "" }
+                if i == 0u64 {
+                    payload = src
+                } else {
+                    payload = "$payload$sep$src"
+                }
+            }
+            s.job_seq = s.job_seq + 1u64
+            let (opath, dpath) = spawn_bg_python(run_all_worker_py(), s.tabs[ti].path.clone(), payload, "", "", "", "", s.job_seq, s.temp_dir.clone())
+            if !dpath.is_empty() {
+                s.job_active = true
+                s.job_kind = "run_all"
+                s.job_tab = ti
+                s.job_result_path = opath
+                s.job_done_path = dpath
+                s.status = "Running all..."
+                cmds.after(std.time.millis(120i64), Msg.PollJob)
+            } else {
+                s.status = "Failed to launch worker"
+            }
+        },
+        Msg.PollJob => {
+            if !s.job_active {
+                return
+            }
+            if !(std.sys.Fs.exists(s.job_done_path) ?? false) {
+                cmds.after(std.time.millis(120i64), Msg.PollJob)
+                return
+            }
+            let raw = try { std.sys.Fs.read_text(s.job_result_path)? } catch { _ => "" }
+            let kind = s.job_kind.clone()
+            let jtab = s.job_tab
+            let jcell = s.job_cell
+            let jec = s.job_exec_count
+            let cleanup_seq = s.job_seq
+            let cleanup_tmp = s.temp_dir.clone()
+            s.job_active = false
+            s.job_kind = ""
+            cleanup_job_files(cleanup_tmp, cleanup_seq)
+            if kind == "run_all" && jtab < s.tabs.len() {
+                s.last_vars = apply_run_all_output(mut s.tabs[jtab], raw)
+                s.status = "Idle"
+                let auto_df: Option<u64> = .None
+                for ci in 0..s.tabs[jtab].cells.len() {
+                    let cc = s.tabs[jtab].cells[ci].clone()
+                    if !cc.is_error && cc.output.starts_with("[DataFrame]") {
+                        auto_df = .Some(ci)
+                    }
+                }
+                if auto_df is .Some(df_ci) {
+                    cmds.send(Msg.WrangleCell(df_ci))
+                }
+            } else if kind == "run_cell" && jtab < s.tabs.len() && jcell < s.tabs[jtab].cells.len() {
+                let is_err = raw.contains("<<<BJ_ERR>>>")
+                let clean = raw.replace("<<<BJ_ERR>>>", "").trim()
+                let is_df = !is_err && clean.starts_with("[DataFrame]")
+                let old = s.tabs[jtab].cells[jcell].clone()
+                s.tabs[jtab].cells[jcell] = NativeCell {
+                    exec_count: .Some(jec),
+                    output: clean,
                     is_error: is_err,
                     ..old
                 }
                 s.status = "Idle"
+                if is_df {
+                    cmds.send(Msg.WrangleCell(jcell))
+                }
+            } else if kind == "wrangle" {
+                apply_wrangler_output(mut s.wrangler, raw)
+                s.status = "Idle"
+            } else if kind == "ai" {
+                s.ai_reply = raw.replace("<<<BJ_ERR>>>", "").trim()
+                if s.ai_reply.is_empty() {
+                    s.ai_reply = "(empty response)"
+                }
+                s.status = "Idle"
+            } else {
+                s.status = "Idle"
             }
-        },
-        Msg.RunAll => {
-            s.last_vars = run_all_once(mut s.tabs[ti])
-            s.status = "Idle"
         },
         Msg.ClearOutputs => {
             for i in 0..s.tabs[ti].cells.len() {
@@ -1035,8 +1708,37 @@ fn handle_msg(mut s: LiteState, move msg: Msg) needs { std.sys.Process } {
             s.status = "Restarted"
         },
         Msg.SaveNotebook => {
-            s.tabs[ti].dirty = false
-            s.status = "Saved"
+            let target_path = if s.tabs[ti].path.trim().is_empty() {
+                "${s.cwd}\\${s.tabs[ti].title}"
+            } else {
+                s.tabs[ti].path.clone()
+            }
+            let sep = "<<<BJ_CELL>>>"
+            let ksep = "<<<BJ_KIND>>>"
+            let payload = ""
+            for i in 0..s.tabs[ti].cells.len() {
+                let c = s.tabs[ti].cells[i].clone()
+                let entry = "${c.kind}$ksep${c.source}$ksep${c.output}"
+                if i == 0u64 {
+                    payload = entry
+                } else {
+                    payload = "$payload$sep$entry"
+                }
+            }
+            let py = "import json,os,sys\np=sys.argv[1]\nraw=sys.argv[2]\ncells=[]\nfor chunk in raw.split('<<<BJ_CELL>>>'):\n  parts=chunk.split('<<<BJ_KIND>>>')\n  kind=parts[0] if len(parts)>0 and parts[0] in ('code','markdown') else 'code'\n  src=parts[1] if len(parts)>1 else ''\n  out=parts[2] if len(parts)>2 else ''\n  src_lines=[ln+'\\n' for ln in src.split('\\n')]\n  if src_lines: src_lines[-1]=src_lines[-1].rstrip('\\n')\n  cell={'cell_type':kind,'metadata':{},'source':src_lines}\n  if kind=='code':\n    cell['execution_count']=None\n    cell['outputs']=[{'output_type':'stream','name':'stdout','text':[out]}] if out else []\n  cells.append(cell)\nnb={'cells':cells,'metadata':{},'nbformat':4,'nbformat_minor':5}\nwith open(p,'w',encoding='utf-8') as f: json.dump(nb,f,indent=1)\nprint('Saved '+os.path.basename(p))\n"
+            let cmd = std.sys.command("python")
+            cmd.args.push("-c")
+            cmd.args.push(py)
+            cmd.args.push(target_path.clone())
+            cmd.args.push(payload)
+            try {
+                let out = std.sys.Process.run(cmd)?
+                s.tabs[ti].path = target_path
+                s.tabs[ti].dirty = false
+                s.status = out.stdout.trim()
+            } catch {
+                _ => { s.status = "Save failed" },
+            }
         },
         Msg.ToggleLeftPanel => { s.left_open = !s.left_open },
         Msg.SetLeftTab(t) => {
@@ -1049,7 +1751,124 @@ fn handle_msg(mut s: LiteState, move msg: Msg) needs { std.sys.Process } {
         },
         Msg.ToggleVarsPanel => { s.vars_open = !s.vars_open },
         Msg.FilterFiles(txt) => { s.file_filter = txt },
-        Msg.RefreshFiles => { s.files = load_files_via_python(s.cwd) },
+        Msg.RefreshFiles => {
+            s.files = load_files_via_python(s.cwd)
+            s.fs_note = ""
+        },
+        Msg.FsStartNew(mode) => {
+            s.fs_input = if mode == "new_dir" { "" } else { "new.ipynb" }
+            s.fs_mode = mode
+            s.fs_target = ""
+            s.fs_note = ""
+        },
+        Msg.FsStartRename(fi) => {
+            if fi < s.files.len() {
+                let ent = s.files[fi].clone()
+                s.fs_mode = "rename"
+                s.fs_target = ent.full_path
+                s.fs_input = ent.name
+                s.fs_note = ""
+            }
+        },
+        Msg.FsSetNameInput(txt) => {
+            s.fs_input = txt
+        },
+        Msg.FsCancel => {
+            s.fs_mode = ""
+            s.fs_target = ""
+            s.fs_input = ""
+        },
+        Msg.FsConfirm => {
+            let name = s.fs_input.trim()
+            if name.is_empty() {
+                s.fs_note = "Name cannot be empty"
+            } else {
+                let py = "import json,os,sys\nmode,cwd,target,name=sys.argv[1:5]\nif mode=='new_dir':\n  os.makedirs(os.path.join(cwd,name),exist_ok=True)\n  print('Created folder: '+name)\nelif mode=='new_file':\n  p=os.path.join(cwd,name)\n  if not os.path.exists(p):\n    with open(p,'w',encoding='utf-8') as f:\n      if name.lower().endswith('.ipynb'):\n        json.dump({'cells':[{'cell_type':'code','execution_count':None,'metadata':{},'outputs':[],'source':[]}],'metadata':{},'nbformat':4,'nbformat_minor':5},f,indent=1)\n      else:\n        f.write('')\n  print('Created: '+name)\nelif mode=='rename':\n  dst=os.path.join(os.path.dirname(target),name)\n  os.rename(target,dst)\n  print('Renamed to: '+name)\n"
+                let cmd = std.sys.command("python")
+                cmd.args.push("-c")
+                cmd.args.push(py)
+                cmd.args.push(s.fs_mode.clone())
+                cmd.args.push(s.cwd.clone())
+                cmd.args.push(s.fs_target.clone())
+                cmd.args.push(name)
+                try {
+                    let out = std.sys.Process.run(cmd)?
+                    s.fs_note = out.stdout.trim()
+                } catch {
+                    std.sys.Nonzero { output, .. } => { s.fs_note = output.stderr.trim() },
+                    _ => { s.fs_note = "Operation failed" },
+                }
+                s.fs_mode = ""
+                s.fs_target = ""
+                s.fs_input = ""
+                s.files = load_files_via_python(s.cwd)
+            }
+        },
+        Msg.FsCopy(fi) => {
+            if fi < s.files.len() {
+                let ent = s.files[fi].clone()
+                s.fs_clipboard = ent.full_path
+                s.fs_note = "Copied: ${ent.name}"
+            }
+        },
+        Msg.FsPaste => {
+            if !s.fs_clipboard.is_empty() {
+                let py = "import os,shutil,sys\nsrc,cwd=sys.argv[1],sys.argv[2]\nbase=os.path.basename(src)\ndst=os.path.join(cwd,base)\nif os.path.exists(dst):\n  stem,ext=os.path.splitext(base)\n  k=1\n  while os.path.exists(dst):\n    dst=os.path.join(cwd,f'{stem}_copy{k}{ext}')\n    k+=1\nif os.path.isdir(src): shutil.copytree(src,dst)\nelse: shutil.copy2(src,dst)\nprint('Pasted: '+os.path.basename(dst))\n"
+                let cmd = std.sys.command("python")
+                cmd.args.push("-c")
+                cmd.args.push(py)
+                cmd.args.push(s.fs_clipboard.clone())
+                cmd.args.push(s.cwd.clone())
+                try {
+                    let out = std.sys.Process.run(cmd)?
+                    s.fs_note = out.stdout.trim()
+                } catch {
+                    std.sys.Nonzero { output, .. } => { s.fs_note = output.stderr.trim() },
+                    _ => { s.fs_note = "Paste failed" },
+                }
+                s.files = load_files_via_python(s.cwd)
+            }
+        },
+        Msg.FsDelete(fi) => {
+            if fi < s.files.len() {
+                s.fs_del_confirm = .Some(fi)
+            }
+        },
+        Msg.FsCancelDelete => {
+            s.fs_del_confirm = .None
+        },
+        Msg.FsConfirmDelete(fi) => {
+            s.fs_del_confirm = .None
+            if fi < s.files.len() {
+                let ent = s.files[fi].clone()
+                let py = "import os,shutil,sys\np=sys.argv[1]\nif os.path.isdir(p): shutil.rmtree(p)\nelif os.path.exists(p): os.remove(p)\nprint('Deleted: '+os.path.basename(p))\n"
+                let cmd = std.sys.command("pythonw")
+                cmd.args.push("-c")
+                cmd.args.push(py)
+                cmd.args.push(ent.full_path.clone())
+                try {
+                    let _ = std.sys.Process.run(cmd)?
+                    s.fs_note = "Deleted: ${ent.name}"
+                } catch {
+                    _ => { s.fs_note = "Delete failed" },
+                }
+                s.files = load_files_via_python(s.cwd)
+            }
+        },
+        Msg.StopJob => {
+            if s.job_active {
+                let cseq = s.job_seq
+                let ctmp = s.temp_dir.clone()
+                s.job_active = false
+                s.job_kind = ""
+                s.status = "Stopped"
+                cleanup_job_files(ctmp, cseq)
+            }
+        },
+        Msg.SavePrefs => {
+            save_user_config(s.clone())
+            s.status = "Preferences saved"
+        },
         Msg.GoParentDir => {
             let parent = run_python_code("import os; print(os.path.dirname(os.path.abspath(r'${s.cwd}')))")
             s.cwd = parent.0
@@ -1103,49 +1922,66 @@ fn handle_msg(mut s: LiteState, move msg: Msg) needs { std.sys.Process } {
         },
         Msg.CycleTheme => {
             s.theme = (s.theme + 1u8) % 4u8
+            save_user_config(s.clone())
         },
         Msg.SetTheme(idx) => {
             s.theme = idx % 4u8
+            save_user_config(s.clone())
         },
         Msg.CycleAiProvider => {
-            s.ai_provider = (s.ai_provider + 1u8) % 3u8
+            s.ai_provider = (s.ai_provider + 1u8) % 4u8
+            save_user_config(s.clone())
         },
         Msg.SetAiKey(txt) => {
             s.ai_key = txt
+            save_user_config(s.clone())
+        },
+        Msg.SetAiUrl(txt) => {
+            s.ai_url = txt
+            save_user_config(s.clone())
+        },
+        Msg.SetAiModel(txt) => {
+            s.ai_model = txt
+            save_user_config(s.clone())
         },
         Msg.SetAiPrompt(txt) => {
             s.ai_prompt = txt
         },
         Msg.SendAiPrompt => {
-            if s.ai_key.trim().is_empty() {
+            if s.job_active {
+                s.ai_reply = "Busy — wait for current run to finish."
+            } else if s.ai_provider != 3u8 && s.ai_key.trim().is_empty() {
                 s.ai_reply = "Please paste your API key first."
+            } else if s.ai_provider == 3u8 && s.ai_url.trim().is_empty() {
+                s.ai_reply = "Enter your custom OpenAI-compatible Endpoint URL first."
             } else if s.ai_prompt.trim().is_empty() {
                 s.ai_reply = "Type a question first."
             } else {
                 let url = match s.ai_provider {
                     0u8 => "https://api.openai.com/v1/chat/completions",
                     1u8 => "https://openrouter.ai/api/v1/chat/completions",
-                    _ => "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+                    2u8 => "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+                    _ => s.ai_url.trim(),
                 }
                 let model = match s.ai_provider {
                     0u8 => "gpt-4o-mini",
                     1u8 => "openai/gpt-4o-mini",
-                    _ => "gemini-2.0-flash",
+                    2u8 => "gemini-2.0-flash",
+                    _ => if s.ai_model.trim().is_empty() { "default" } else { s.ai_model.trim() },
                 }
-                let py = "import json,sys,urllib.request; req=urllib.request.Request(sys.argv[1], data=json.dumps({'model':sys.argv[3],'messages':[{'role':'user','content':sys.argv[4]}]}).encode(), headers={'Content-Type':'application/json','Authorization':'Bearer '+sys.argv[2]}); r=json.loads(urllib.request.urlopen(req,timeout=30).read().decode()); print(r['choices'][0]['message']['content'])"
-                let cmd = std.sys.command("python")
-                cmd.args.push("-c")
-                cmd.args.push(py)
-                cmd.args.push(url)
-                cmd.args.push(s.ai_key.trim())
-                cmd.args.push(model)
-                cmd.args.push(s.ai_prompt.clone())
-                try {
-                    let out = std.sys.Process.run(cmd)?
-                    s.ai_reply = if !out.stdout.is_empty() { out.stdout.trim() } else { out.stderr.trim() }
-                } catch {
-                    std.sys.Nonzero { output, .. } => { s.ai_reply = output.stderr.trim() },
-                    std.sys.IoError { kind, .. } => { s.ai_reply = "Error: $kind" },
+                let py = "import json,sys,urllib.request\nurl,key,model,prompt=sys.argv[1],sys.argv[2],sys.argv[3],sys.argv[4]\nhdrs={'Content-Type':'application/json'}\nif key: hdrs['Authorization']='Bearer '+key\nreq=urllib.request.Request(url,data=json.dumps({'model':model,'messages':[{'role':'user','content':prompt}]}).encode(),headers=hdrs)\nr=json.loads(urllib.request.urlopen(req,timeout=45).read().decode())\nprint(r['choices'][0]['message']['content'])\n"
+                s.ai_reply = "Thinking..."
+                s.job_seq = s.job_seq + 1u64
+                let (opath, dpath) = spawn_bg_python(py, url, s.ai_key.trim(), model, s.ai_prompt.clone(), "", "", s.job_seq, s.temp_dir.clone())
+                if !dpath.is_empty() {
+                    s.job_active = true
+                    s.job_kind = "ai"
+                    s.job_result_path = opath
+                    s.job_done_path = dpath
+                    s.status = "Asking AI..."
+                    cmds.after(std.time.millis(120i64), Msg.PollJob)
+                } else {
+                    s.ai_reply = "Failed to launch AI request worker."
                 }
             }
         },
@@ -1171,7 +2007,31 @@ fn handle_msg(mut s: LiteState, move msg: Msg) needs { std.sys.Process } {
                     header_text: "",
                     summary_text: "",
                 }
-                fetch_wrangler_page(s.tabs[ti].clone(), mut s.wrangler, false)
+                s.wrangler.status_note = "Loading..."
+                let setup = ""
+                for i in 0..idx {
+                    if i < s.tabs[ti].cells.len() {
+                        let c = s.tabs[ti].cells[i].clone()
+                        if c.kind == "code" && !c.source.trim().is_empty() {
+                            setup = "$setup<<<BJ_CELL>>>${c.source}"
+                        }
+                    }
+                }
+                let expr = s.tabs[ti].cells[idx].source.trim()
+                s.job_seq = s.job_seq + 1u64
+                let (opath, dpath) = spawn_bg_python(wrangler_worker_py(), s.tabs[ti].path.clone(), setup, expr, "", "0", "0|0|0|0", s.job_seq, s.temp_dir.clone())
+                if !dpath.is_empty() {
+                    s.job_active = true
+                    s.job_kind = "wrangle"
+                    s.job_tab = ti
+                    s.job_cell = idx
+                    s.job_result_path = opath
+                    s.job_done_path = dpath
+                    s.status = "Loading wrangler..."
+                    cmds.after(std.time.millis(120i64), Msg.PollJob)
+                } else {
+                    s.wrangler.status_note = "Failed to launch worker"
+                }
             }
         },
         Msg.WrangleClose => {
@@ -1179,6 +2039,39 @@ fn handle_msg(mut s: LiteState, move msg: Msg) needs { std.sys.Process } {
         },
         Msg.WrangleToggleSummary => {
             s.wrangler.show_summary = !s.wrangler.show_summary
+            s.wrangler.view_mode = if s.wrangler.show_summary { 1u8 } else { 0u8 }
+        },
+        Msg.WrangleSetView(vm) => {
+            s.wrangler.view_mode = vm
+            s.wrangler.show_summary = vm == 1u8
+        },
+        Msg.WrangleSort(col) => {
+            if s.wrangler.sort_col == col {
+                if s.wrangler.sort_asc {
+                    s.wrangler.sort_asc = false
+                } else {
+                    s.wrangler.sort_col = ""
+                    s.wrangler.sort_asc = true
+                }
+            } else {
+                s.wrangler.sort_col = col
+                s.wrangler.sort_asc = true
+            }
+            cmds.send(Msg.WrangleAction("refresh"))
+        },
+        Msg.WrangleColPage(delta) => {
+            if delta < 0 {
+                if s.wrangler.col_offset >= 7u64 {
+                    s.wrangler.col_offset = s.wrangler.col_offset - 7u64
+                } else {
+                    s.wrangler.col_offset = 0u64
+                }
+            } else {
+                if s.wrangler.col_offset + 7u64 < s.wrangler.cols_count {
+                    s.wrangler.col_offset = s.wrangler.col_offset + 7u64
+                }
+            }
+            cmds.send(Msg.WrangleAction("refresh"))
         },
         Msg.WrangleFilter(txt) => {
             s.wrangler.filter_text = txt
@@ -1190,7 +2083,32 @@ fn handle_msg(mut s: LiteState, move msg: Msg) needs { std.sys.Process } {
                 s.wrangler.page = s.wrangler.page + 1u64
             }
             if !fetch_wrangler_page_fast(mut s.wrangler) {
-                fetch_wrangler_page(s.tabs[ti].clone(), mut s.wrangler, false)
+                s.wrangler.status_note = "Loading..."
+                let widx = s.wrangler.cell_idx
+                let setup = ""
+                for i in 0..widx {
+                    if i < s.tabs[ti].cells.len() {
+                        let c = s.tabs[ti].cells[i].clone()
+                        if c.kind == "code" && !c.source.trim().is_empty() {
+                            setup = "$setup<<<BJ_CELL>>>${c.source}"
+                        }
+                    }
+                }
+                let expr = if widx < s.tabs[ti].cells.len() { s.tabs[ti].cells[widx].source.trim() } else { s.wrangler.var_name }
+                s.job_seq = s.job_seq + 1u64
+                let (opath, dpath) = spawn_bg_python(wrangler_worker_py(), s.tabs[ti].path.clone(), setup, expr, s.wrangler.filter_text.clone(), "${s.wrangler.page}", "0|0|0|0", s.job_seq, s.temp_dir.clone())
+                if !dpath.is_empty() {
+                    s.job_active = true
+                    s.job_kind = "wrangle"
+                    s.job_tab = ti
+                    s.job_cell = widx
+                    s.job_result_path = opath
+                    s.job_done_path = dpath
+                    s.status = "Loading wrangler..."
+                    cmds.after(std.time.millis(120i64), Msg.PollJob)
+                } else {
+                    s.wrangler.status_note = "Failed to launch worker"
+                }
             }
         },
         Msg.WrangleAction(act) => {
@@ -1204,29 +2122,150 @@ fn handle_msg(mut s: LiteState, move msg: Msg) needs { std.sys.Process } {
             } else if act == "dedup" {
                 s.wrangler.dedup = !s.wrangler.dedup
                 s.wrangler.page = 0u64
+            } else if act == "trim" {
+                s.wrangler.trim_ws = !s.wrangler.trim_ws
+                s.wrangler.page = 0u64
+            } else if act == "nulls_only" {
+                s.wrangler.nulls_only = !s.wrangler.nulls_only
+                s.wrangler.page = 0u64
+            } else if act == "reset" {
+                s.wrangler.drop_na = false
+                s.wrangler.fill_na = false
+                s.wrangler.dedup = false
+                s.wrangler.trim_ws = false
+                s.wrangler.nulls_only = false
+                s.wrangler.filter_text = ""
+                s.wrangler.sort_col = ""
+                s.wrangler.sort_asc = true
+                s.wrangler.col_offset = 0u64
+                s.wrangler.page = 0u64
             } else if act == "export_csv" {
                 do_export = true
             } else {
                 s.wrangler.page = 0u64
             }
-            fetch_wrangler_page(s.tabs[ti].clone(), mut s.wrangler, do_export)
+            if s.job_active {
+                s.status = "Busy — wait for current run"
+                return
+            }
+            let setup = ""
+            for i in 0..s.wrangler.cell_idx {
+                if i < s.tabs[ti].cells.len() {
+                    let c = s.tabs[ti].cells[i].clone()
+                    if c.kind == "code" && !c.source.trim().is_empty() {
+                        setup = "$setup<<<BJ_CELL>>>${c.source}"
+                    }
+                }
+            }
+            let expr = if s.wrangler.cell_idx < s.tabs[ti].cells.len() { s.tabs[ti].cells[s.wrangler.cell_idx].source.trim() } else { s.wrangler.var_name }
+            let flags = "${if s.wrangler.drop_na { "1" } else { "0" }}|${if s.wrangler.fill_na { "1" } else { "0" }}|${if s.wrangler.dedup { "1" } else { "0" }}|${if do_export { "1" } else { "0" }}|${if s.wrangler.trim_ws { "1" } else { "0" }}|${if s.wrangler.nulls_only { "1" } else { "0" }}|${s.wrangler.sort_col}|${if s.wrangler.sort_asc { "1" } else { "0" }}|${s.wrangler.col_offset}"
+            s.wrangler.status_note = "Updating..."
+            s.job_seq = s.job_seq + 1u64
+            let (opath, dpath) = spawn_bg_python(wrangler_worker_py(), s.tabs[ti].path.clone(), setup, expr, s.wrangler.filter_text.clone(), "${s.wrangler.page}", flags, s.job_seq, s.temp_dir.clone())
+            if !dpath.is_empty() {
+                s.job_active = true
+                s.job_kind = "wrangle"
+                s.job_tab = ti
+                s.job_cell = s.wrangler.cell_idx
+                s.job_result_path = opath
+                s.job_done_path = dpath
+                s.status = "Updating wrangler..."
+                cmds.after(std.time.millis(120i64), Msg.PollJob)
+            } else {
+                s.wrangler.status_note = "Failed to launch worker"
+            }
         },
         Msg.NoOp => {},
+    }
+}
+
+fn cleanup_job_files(temp_dir: str, seq: u64) needs { std.sys.Process } {
+    if temp_dir.is_empty() || seq == 0u64 {
+        return
+    }
+    let py = "import glob,os,sys\nd,seq=sys.argv[1],sys.argv[2]\nfor p in glob.glob(os.path.join(d,f'bloody_job_{seq}*')):\n  try: os.remove(p)\n  except OSError: pass\n"
+    let cmd = std.sys.command("pythonw")
+    cmd.args.push("-c")
+    cmd.args.push(py)
+    cmd.args.push(temp_dir.clone())
+    cmd.args.push("$seq")
+    try {
+        let _ = std.sys.Process.run(cmd)?
+    } catch {
+        _ => {},
+    }
+}
+
+fn save_user_config(s: LiteState) needs { std.sys.Process } {
+    let py = "import json,os,sys\np=os.path.join(os.path.expanduser('~'),'.bloody-jupyter','config.json')\nos.makedirs(os.path.dirname(p),exist_ok=True)\ncfg={'theme':int(sys.argv[1]),'ai_provider':int(sys.argv[2]),'ai_key':sys.argv[3],'ai_url':sys.argv[4],'ai_model':sys.argv[5]}\nwith open(p,'w',encoding='utf-8') as f: json.dump(cfg,f,indent=2)\n"
+    let cmd = std.sys.command("pythonw")
+    cmd.args.push("-c")
+    cmd.args.push(py)
+    cmd.args.push("${s.theme}")
+    cmd.args.push("${s.ai_provider}")
+    cmd.args.push(s.ai_key.clone())
+    cmd.args.push(s.ai_url.clone())
+    cmd.args.push(s.ai_model.clone())
+    try {
+        let _ = std.sys.Process.run(cmd)?
+    } catch {
+        _ => {},
+    }
+}
+
+fn load_user_config(mut s: LiteState) needs { std.sys.Process } {
+    let py = "import json,os\np=os.path.join(os.path.expanduser('~'),'.bloody-jupyter','config.json')\nif os.path.isfile(p):\n  c=json.load(open(p,'r',encoding='utf-8'))\n  print('T:'+str(c.get('theme',0)))\n  print('P:'+str(c.get('ai_provider',0)))\n  print('K:'+str(c.get('ai_key','')))\n  print('U:'+str(c.get('ai_url','')))\n  print('M:'+str(c.get('ai_model','')))\n"
+    let cmd = std.sys.command("python")
+    cmd.args.push("-c")
+    cmd.args.push(py)
+    try {
+        let out = std.sys.Process.run(cmd)?
+        for line in out.stdout.split("\n") {
+            let l = line.trim()
+            if l.starts_with("T:") {
+                s.theme = (l[2u64..l.len()].parse_u64() ?? 0u64).to_u8() % 4u8
+            } else if l.starts_with("P:") {
+                s.ai_provider = (l[2u64..l.len()].parse_u64() ?? 0u64).to_u8() % 4u8
+            } else if l.starts_with("K:") {
+                s.ai_key = l[2u64..l.len()].clone()
+            } else if l.starts_with("U:") {
+                s.ai_url = l[2u64..l.len()].clone()
+            } else if l.starts_with("M:") {
+                s.ai_model = l[2u64..l.len()].clone()
+            }
+        }
+    } catch {
+        _ => {},
+    }
+}
+
+fn trim_self_ws() needs { std.sys.Process } {
+    let py = "import os,subprocess,sys\nif os.name=='nt':\n  pid=os.getppid()\n  code=f'import ctypes,time; time.sleep(2.5); h=ctypes.windll.kernel32.OpenProcess(0x0500,False,{pid}); h and (ctypes.windll.psapi.EmptyWorkingSet(h), ctypes.windll.kernel32.CloseHandle(h))'\n  pw=os.path.join(os.path.dirname(sys.executable),'pythonw.exe')\n  exe=pw if os.path.isfile(pw) else sys.executable\n  subprocess.Popen([exe,'-c',code],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,creationflags=0x08000000)\n"
+    let cmd = std.sys.command("pythonw")
+    cmd.args.push("-c")
+    cmd.args.push(py)
+    try {
+        let _ = std.sys.Process.run(cmd)?
+    } catch {
+        _ => {},
     }
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host, ui.WindowHost } {
         let state = LiteState.default()
+        load_user_config(mut state)
+        state.temp_dir = run_python_code("import tempfile; print(tempfile.gettempdir())").0.trim()
         state.files = load_files_via_python(state.cwd)
+        trim_self_ws()
         ui.app.run(
             "Bloody Jupyter (Zero-Chromium)",
             1280.0,
             800.0,
             move state,
             draw,
-            { mut s, move msg, mut _cmds =>
-                handle_msg(mut s, move msg)
+            { mut s, move msg, mut cmds =>
+                handle_msg(mut s, move msg, mut cmds)
             },
         )
     }

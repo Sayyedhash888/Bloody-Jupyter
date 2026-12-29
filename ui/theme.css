@@ -1080,3 +1080,81 @@ html[data-os="windows"] .bj-win-ctl { display: none; }
   resize: vertical;
 }
 .bj-ai-row { display: flex; justify-content: space-between; align-items: center; gap: 6px; font-size: 11px; color: var(--ink-muted); }
+
+/* Pro Data Wrangler (v0.3.1) */
+.bj-dw-subbar {
+  border-top: 1px solid var(--border);
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.bj-dw-active {
+  background: var(--accent) !important;
+  color: #fff !important;
+  border-color: var(--accent) !important;
+}
+.bj-dw-idx {
+  color: var(--muted);
+  text-align: right;
+  font-size: 11px;
+  width: 42px;
+  user-select: none;
+}
+.bj-dw-null {
+  color: #b45309;
+  background: rgba(245, 158, 11, 0.14);
+  font-style: italic;
+  font-size: 11px;
+}
+.bj-dw-stats-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: 10px;
+  padding: 12px;
+}
+.bj-dw-stat-card {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 10px;
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.bj-dw-sc-hdr {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 6px;
+}
+.bj-dw-corr-wrap {
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.bj-dw-pairs {
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.5;
+}
+.bj-dw-code-wrap {
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.bj-dw-code {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--well, rgba(0, 0, 0, 0.04));
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  overflow-x: auto;
+}
+.bj-dw-empty {
+  padding: 16px;
+  color: var(--muted);
+  font-size: 12px;
+}

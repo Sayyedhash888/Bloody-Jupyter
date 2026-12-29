@@ -204,8 +204,8 @@ class KernelBridge:
         data = self._eval_json(snippet)
         return data if isinstance(data, dict) and "vars" in data else {"vars": []}
 
-    def wrangler_page(self, var_name: str = "df", page: int = 0, page_size: int = 50, search: str = "", sort_col: str = "", sort_asc: bool = True, filter_col: str = "", include_summary: bool = False) -> Dict[str, Any]:
-        """Fetch a paginated PyCharm-style slice + cached column histograms from a live kernel DataFrame."""
+    def wrangler_page(self, var_name: str = "df", page: int = 0, page_size: int = 50, search: str = "", sort_col: str = "", sort_asc: bool = True, filter_col: str = "", include_summary: bool = False, nulls_only: bool = False) -> Dict[str, Any]:
+        """Fetch a paginated PyCharm-style slice + full-dataset nulls/histograms from a live kernel DataFrame."""
         snippet = (
             "import json as _bj_json, math as _bj_math\n"
             f"_bj_name = {var_name!r}\n"
@@ -216,6 +216,7 @@ class KernelBridge:
             f"_bj_sc = {sort_col!r}\n"
             f"_bj_asc = {bool(sort_asc)!r}\n"
             f"_bj_sum = {bool(include_summary)!r}\n"
+            f"_bj_nulls_only = {bool(nulls_only)!r}\n"
             "_bj_obj = globals().get(_bj_name)\n"
             "if _bj_obj is None:\n"
             "    for _k, _v in list(globals().items()):\n"
@@ -229,6 +230,11 @@ class KernelBridge:
             "    _bj_eng = 'polars' if _bj_mod.startswith('polars') else 'pandas'\n"
             "    _bj_df = _bj_obj\n"
             "    if _bj_eng == 'pandas':\n"
+            "        if _bj_nulls_only:\n"
+            "            if _bj_fc and _bj_fc in _bj_df.columns:\n"
+            "                _bj_df = _bj_df[_bj_df[_bj_fc].isna()]\n"
+            "            else:\n"
+            "                _bj_df = _bj_df[_bj_df.isna().any(axis=1)]\n"
             "        if _bj_q:\n"
             "            if _bj_fc and _bj_fc in _bj_df.columns:\n"
             "                _bj_df = _bj_df[_bj_df[_bj_fc].astype(str).str.contains(_bj_q, case=False, na=False)]\n"
@@ -243,14 +249,14 @@ class KernelBridge:
             "        _bj_slice = _bj_df.iloc[_bj_start:_bj_start + _bj_ps]\n"
             "        _bj_rows = [{str(k): (None if (isinstance(v, float) and _bj_math.isnan(v)) else (v.item() if hasattr(v, 'item') else (str(v) if not isinstance(v, (int, float, bool, str, type(None))) else v))) for k, v in r.items()} for r in _bj_slice.to_dict(orient='records')]\n"
             "        _bj_cache = globals().setdefault('_bj_hist_cache', {})\n"
-            "        _bj_ckey = (_bj_name, _bj_q, _bj_fc, _bj_total, _bj_sum)\n"
+            "        _bj_ckey = (_bj_name, _bj_q, _bj_fc, _bj_total, _bj_sum, _bj_nulls_only)\n"
             "        _bj_profiles = _bj_cache.get(_bj_ckey)\n"
             "        if _bj_profiles is None:\n"
             "            _bj_sample = _bj_df.head(500)\n"
             "            _bj_profiles = []\n"
             "            for _c in _bj_cols:\n"
             "                _s = _bj_sample[_c]\n"
-            "                _nulls = int(_s.isna().sum())\n"
+            "                _nulls = int(_bj_df[_c].isna().sum())\n"
             "                _dt = str(_s.dtype)\n"
             "                _stats = None\n"
             "                if _s.dtype.kind in 'iuf':\n"
@@ -617,6 +623,7 @@ def handle_rpc_loop() -> int:
                     sort_asc=bool(req.get("sort_asc", True)),
                     filter_col=req.get("filter_col", ""),
                     include_summary=bool(req.get("include_summary", False)),
+                    nulls_only=bool(req.get("nulls_only", False)),
                 )
             elif method == "complete_code":
                 result = bridge.complete_code(req.get("code", ""), int(req.get("cursor_pos", 0) or 0))
