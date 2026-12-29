@@ -63,6 +63,45 @@ flowchart LR
     Worker --> DW2["Lite Data Wrangler"]
 ```
 
+### 2. Lite Non-Blocking Worker Flow
+
+```mermaid
+sequenceDiagram
+    participant UI as Bloody Lite UI Thread (pkg/ui)
+    participant W as pythonw Worker (lite_worker.py)
+    participant IPC as Named Pipe / Unix Socket
+
+    UI->>W: Send cell / Wrangler request
+    Note over UI: Sleeps at 0% CPU when idle (adaptive guard)
+    W->>W: Execute in persistent namespace (MPLBACKEND=Agg)
+    W->>IPC: Return stdout, result, DataFrame slice, PNG path
+    IPC-->>UI: Wake UI & render output
+    Note over UI: Auto-open Data Wrangler on DataFrame output
+```
+
+### 3. Data Wrangler Transform Pipeline
+
+```mermaid
+flowchart TD
+    DF["DataFrame / Tabular File (.csv, .tsv, .parquet, .xlsx, .json)"] --> Health["Data Health Alerts (high-null, constant, collinear)"]
+    Health --> Steps["Non-Destructive Pipeline Steps Bar"]
+    Steps --> Ops["Trim / Drop NA / Fill NA / Dedup / One-Hot / Ordinal / Scale 0-1 / StdScale / Log1p / Derive Col / Cell Edit"]
+    Ops --> Views["Grid / Transpose / Stats / Corr / Charts (OLS R², KDE, Box, Hexbin) / Compare (dual dropdowns)"]
+    Ops --> Code["Code Tab (Pandas / Polars / DuckDB SQL) -> Insert & Run Below"]
+```
+
+### 4. Bloody Normal vs. Lite vs. Vanilla JupyterLab
+
+| Feature | Vanilla JupyterLab (Browser) | Bloody Normal (`bloody jupyter`) | Bloody Lite (`bloody jupyter lite`) |
+|---|---|---|---|
+| **Transport / Server** | Local Tornado **HTTP server** + WebSocket bridge | **No HTTP server** (direct ZeroMQ to `ipykernel`) | **No HTTP server** (local Named Pipe / Unix socket worker) |
+| **UI Runtime** | Browser tab (Chrome / Edge / Firefox) | Native host + System WebView (WebView2 / WebKitGTK / WKWebView) | Blood Native GPU (`pkg/ui` — **zero Chromium**) |
+| **Idle UI RAM (Windows 11)** | Varies by browser & open extensions *(not benchmarked here)* | **`47.6 MB`** grouped UI Working Set *(screenshot above)* | **`1.9 MB`** trimmed UI Working Set *(screenshot above)* |
+| **Working UI RAM (typical)** | Varies by browser, tabs, & open widgets *(not benchmarked here)* | `~255–275 MB` UI process tree | **`~5–65 MB`** UI process |
+| **Built-in Data Wrangler** | Requires extensions (e.g. Data Wrangler / dtale) | **Built in** (`Grid`, `Transpose`, `Stats`, `Corr`, `Charts`, `Compare`, `Code`) | **Built in** (`Grid`, `Stats`, `Corr`, `Code`, transforms) |
+| **Full Kernel Semantics** | **Full** (`ipykernel`, ipywidgets, debugger, JS outputs) | **Full** (`ipykernel`, ZeroMQ, `%magics`, HTML/JS plots) | **Partial** (persistent worker; no JS ipywidgets or debugger) |
+| **Remote VM Hosting** | Jupyter Server over HTTP/HTTPS + SSH port forward | `bloody jupyter host` / `cloud` (`BJRP v1` + auto SSH tunnel) | `bloody jupyter lite host` / `cloud` (`BJRP v1` + optional `[lite-host]`) |
+
 ### 2. Normal Mode vs. Lite Mode
 
 | Feature | Normal (`bloody jupyter`) | Lite (`bloody jupyter lite`) |
