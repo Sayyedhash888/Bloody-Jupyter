@@ -17,10 +17,16 @@ Opens `.csv`, `.tsv`, `.parquet`, `.xlsx`, `.json` files directly into a dedicat
 
 ![Normal Mode Pro Data Wrangler](assets/screenshots/normal-data-wrangler.png)
 
+#### Stats Card Grid, Correlation Heatmap & Full-Dataset Charts Studio
+![Normal Mode Stats](assets/screenshots/normal-stats.png)
+![Normal Mode Correlation Heatmap](assets/screenshots/normal-corr.png)
+![Normal Mode Charts Studio](assets/screenshots/normal-charts.png)
+
 ### Lite Mode — Zero-Chromium Native GPU (`bloody jupyter lite`)
 Native GPU Data Wrangler with full-dataset profiling (`20,640 × 10 · 207 nulls · 0 dup · 1.73 MB`), 8-bin mini-histograms, sortable headers, numeric/SQL filters, `Drop NA`, `Fill NA`, `Dedup`, `Trim`, `One-Hot`, `Scale 0-1`, `Nulls Only`, `Insert Code`, and row/column pagination.
 
 ![Lite Mode Pro Data Wrangler](assets/screenshots/lite-data-wrangler.png)
+![Lite Mode Correlation Pairs](assets/screenshots/lite-corr.png)
 
 ### Measured Idle Footprint — Windows Task Manager (`v0.3.3`)
 Captured live on Windows 11 Task Manager (**Processes** tab, Working Set) with both windows open and idle (no cells executing, no active notebook kernel load):
