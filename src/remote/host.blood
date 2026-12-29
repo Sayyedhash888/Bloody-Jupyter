@@ -1,0 +1,68 @@
+namespace bloody_jupyter.remote.host
+
+// Headless BJRP v1 host configuration, token banner, and auth/frame helpers.
+
+pub struct HostConfig {
+    pub bind_ip: str = "127.0.0.1"
+    pub port: u16 = 8942u16
+    pub token: str = ""
+    pub lite_mode: bool = false
+    pub workspace_root: str = "."
+}
+
+pub fn build_auth_ok_json(hostname: str, os_name: str, python_version: str, workspace_root: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"ok\":true,\"hostname\":")
+    std.json.push_str_with(mut b, hostname, std.json.PutStrOptions {})
+    b.push_str(",\"os\":")
+    std.json.push_str_with(mut b, os_name, std.json.PutStrOptions {})
+    b.push_str(",\"python\":")
+    std.json.push_str_with(mut b, python_version, std.json.PutStrOptions {})
+    b.push_str(",\"workspace\":")
+    std.json.push_str_with(mut b, workspace_root, std.json.PutStrOptions {})
+    b.push_str("}")
+    std.bytes.Bytes.into_str(move b) ?? "{\"ok\":true}"
+}
+
+pub fn build_auth_err_json(reason: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"ok\":false,\"error\":")
+    std.json.push_str_with(mut b, reason, std.json.PutStrOptions {})
+    b.push_str("}")
+    std.bytes.Bytes.into_str(move b) ?? "{\"ok\":false,\"error\":\"Unauthorized\"}"
+}
+
+pub fn startup_banner(cfg: HostConfig) -> str {
+    let mode = if cfg.lite_mode { "Lite Host (single-worker)" } else { "Host" }
+    let sub = if cfg.lite_mode { "bloody jupyter lite cloud" } else { "bloody jupyter cloud" }
+    let b = std.bytes.Bytes.new()
+    b.push_str("Bloody Jupyter v0.3.3 — Headless $mode\n")
+    b.push_str("Listening on ${cfg.bind_ip}:${cfg.port}\n")
+    b.push_str("Workspace:    ${cfg.workspace_root}\n")
+    b.push_str("Session Token: ${cfg.token}\n\n")
+    b.push_str("Connect via SSH tunnel (recommended):\n")
+    b.push_str("  $sub user@<vm-host> --token ${cfg.token}\n\n")
+    b.push_str("Connect directly:\n")
+    b.push_str("  $sub ${cfg.bind_ip}:${cfg.port} --token ${cfg.token} --direct\n")
+    std.bytes.Bytes.into_str(move b) ?? ""
+}
+
+test "host auth json and banner formatting" {
+    let ok_json = build_auth_ok_json("gpu-vm-01", "Linux", "3.12.2", "/workspace")
+    assert ok_json.contains("\"hostname\":\"gpu-vm-01\"")
+    assert ok_json.contains("\"os\":\"Linux\"")
+    assert ok_json.contains("\"python\":\"3.12.2\"")
+    assert ok_json.contains("\"workspace\":\"/workspace\"")
+
+    let err_json = build_auth_err_json("Invalid token")
+    assert err_json.contains("\"ok\":false")
+
+    let banner = startup_banner(HostConfig {
+        bind_ip: "127.0.0.1",
+        port: 8942u16,
+        token: "bj_deadbeef",
+        lite_mode: true,
+        workspace_root: "/workspace",
+    })
+    assert banner.contains("bloody jupyter lite cloud user@<vm-host> --token bj_deadbeef")
+}

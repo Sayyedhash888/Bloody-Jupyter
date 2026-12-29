@@ -51,11 +51,17 @@ pub fn parse_args(raw: Vec<str>) -> CliArgs {
 
 pub fn usage_lines() -> str {
     let b = std.bytes.Bytes.new()
-    b.push_str("Bloody Jupyter (bloody-jupyter 0.3.1)\n")
+    b.push_str("Bloody Jupyter (bloody-jupyter 0.3.3)\n")
     b.push_str("Ultra-lightweight native Jupyter client written in Blood.\n\n")
     b.push_str("Usage:\n")
     b.push_str("  bloody jupyter [file.ipynb] [--kernel <name>] [--python <path>] [--clean-save]\n")
+    b.push_str("  bloody jupyter host [--port <u16>] [--bind <ip>] [--token <str>]\n")
+    b.push_str("  bloody jupyter cloud [user@host | ip:port] [--token <str>] [--direct]\n")
+    b.push_str("  bloody jupyter lite [file.ipynb]\n")
+    b.push_str("  bloody jupyter lite host [--port <u16>] [--bind <ip>] [--token <str>]\n")
+    b.push_str("  bloody jupyter lite cloud [user@host | ip:port] [--token <str>] [--direct]\n")
     b.push_str("  bloody jupyter --list-kernels\n")
+    b.push_str("  bloody jupyter --version\n")
     b.push_str("  bloody jupyter --help\n")
     std.bytes.Bytes.into_str(move b) ?? ""
 }

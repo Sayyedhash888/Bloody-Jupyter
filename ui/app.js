@@ -411,7 +411,7 @@
     if (f.is_dir || f.kind === "dir") return '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2 3.5h4.5l1.3 1.5H14v8H2z"/></svg>';
     const ext = (f.ext || "").toLowerCase();
     if (ext === ".ipynb") return '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="3" y="2" width="10" height="12" rx="1.2"/><path d="M5.5 6h5M5.5 9h3.5"/></svg>';
-    if (ext === ".csv" || ext === ".parquet") return '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="2.5" y="3" width="11" height="10" rx="1"/><path d="M2.5 6.5h11M6.5 6.5V13"/></svg>';
+    if (ext === ".csv" || ext === ".tsv" || ext === ".parquet" || ext === ".xlsx" || ext === ".xls" || ext === ".json") return '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="2.5" y="3" width="11" height="10" rx="1"/><path d="M2.5 6.5h11M6.5 6.5V13"/></svg>';
     if (ext === ".sql") return '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4"><ellipse cx="8" cy="4.2" rx="4.5" ry="1.6"/><path d="M3.5 4.2v7.6c0 .9 2 1.6 4.5 1.6s4.5-.7 4.5-1.6V4.2"/></svg>';
     return '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M4 2.5h5.5L12.5 5.5v8h-8.5z"/></svg>';
   }
@@ -453,6 +453,19 @@
           refreshFiles(f.rel || (state.currentSubpath ? `${state.currentSubpath}/${f.name}` : f.name), false);
         } else {
           const resp = await rpc("open_file", { path: f.path });
+          if (resp && resp.ok && resp.result && resp.result.kind === "dataframe") {
+            const vname = resp.result.var_name || "df";
+            const nb = makeNotebookTab(f.name, "code");
+            nb.path = f.path;
+            nb.isDataTab = true;
+            nb.dataVar = vname;
+            nb.cells[0].source = vname;
+            state.tabs.push(nb);
+            state.activeTab = state.tabs.length - 1;
+            render();
+            await openInlineWrangler(0, vname, { includeSummary: true, viewMode: "grid" });
+            return;
+          }
           const nb = makeNotebookTab(f.name, f.ext === ".sql" ? "sql" : "code");
           nb.path = f.path;
           if (resp && resp.ok && resp.result) {
@@ -742,11 +755,31 @@
     };
     const topRight = document.createElement("div");
     topRight.className = "bj-dw-group";
+    const copyAs = (fmt) => {
+      const visCols = cols.filter((c) => !dw.hidden_cols || !dw.hidden_cols.includes(c.name));
+      const targetRows = rows;
+      let out = "";
+      if (fmt === "csv") {
+        out = [visCols.map((c) => c.name).join(","), ...targetRows.map((r) => visCols.map((c) => JSON.stringify(r[c.name] ?? "")).join(","))].join("\n");
+      } else if (fmt === "md") {
+        out = ["| " + visCols.map((c) => c.name).join(" | ") + " |", "| " + visCols.map(() => "---").join(" | ") + " |", ...targetRows.map((r) => "| " + visCols.map((c) => String(r[c.name] ?? "NULL")).join(" | ") + " |")].join("\n");
+      } else if (fmt === "json") {
+        out = JSON.stringify(targetRows, null, 2);
+      } else {
+        out = JSON.stringify(targetRows);
+      }
+      if (navigator.clipboard) navigator.clipboard.writeText(out);
+      els.statusMsg.textContent = `Copied ${targetRows.length} rows as ${fmt.toUpperCase()}`;
+    };
     topRight.append(
       mkBtn("Grid", () => setView("grid"), viewMode === "grid"),
+      mkBtn("Transpose", () => { dw.transposed = !dw.transposed; dw.view_mode = "grid"; render(); }, Boolean(dw.transposed && viewMode === "grid")),
       mkBtn("Stats", () => setView("stats"), viewMode === "stats"),
       mkBtn("Corr", () => setView("corr"), viewMode === "corr"),
+      mkBtn("Charts", () => setView("charts"), viewMode === "charts"),
+      mkBtn("Compare", () => setView("compare"), viewMode === "compare"),
       mkBtn("Code", () => setView("code"), viewMode === "code"),
+      mkBtn("Cols", () => { dw.cols_drawer_open = !dw.cols_drawer_open; render(); }, Boolean(dw.cols_drawer_open)),
       mkBtn("Export CSV", async () => {
         const r = await rpc("export_csv", { var_name: vn, search: dw.search, filter_col: dw.filter_col });
         if (r && r.ok && r.result && r.result.ok) els.statusMsg.textContent = `Exported ${r.result.rows} rows -> ${r.result.path}`;
@@ -786,12 +819,37 @@
       }
     });
 
-    const insertCode = (line) => {
+    if (!Array.isArray(dw.steps)) dw.steps = [];
+    if (!Array.isArray(dw.hidden_cols)) dw.hidden_cols = [];
+    if (!Array.isArray(dw.pinned_cols)) dw.pinned_cols = [];
+    const addStep = (label, codeLine, op, col = "") => {
+      dw.steps.push({ id: `${Date.now()}-${Math.random()}`, label, code: codeLine, op, col, enabled: true });
+      render();
+    };
+    const buildPipelineCode = () => {
+      const lines = [`# Reproducible Data Wrangler pipeline for ${vn}`, `df_w = ${vn}.copy()`];
+      if (dw.search) {
+        if (dw.filter_col) {
+          lines.push(`df_w = df_w[df_w[${JSON.stringify(dw.filter_col)}].astype(str).str.contains(${JSON.stringify(dw.search)}, case=False, na=False)]`);
+        } else {
+          lines.push(`df_w = df_w[df_w.astype(str).apply(lambda r: ${JSON.stringify(dw.search.toLowerCase())} in " ".join(r.values).lower(), axis=1)]`);
+        }
+      }
+      if (dw.sort_col) {
+        lines.push(`df_w = df_w.sort_values(by=${JSON.stringify(dw.sort_col)}, ascending=${dw.sort_asc ? "True" : "False"})`);
+      }
+      dw.steps.filter((s) => s.enabled).forEach((s) => lines.push(s.code));
+      lines.push(`${vn} = df_w`);
+      return lines.join("\n");
+    };
+    const insertCode = (line, autoRun = false) => {
       const tab = currentTab();
-      tab.cells.splice(cellIdx + 1, 0, makeCell("code", line));
+      const nc = makeCell("code", line);
+      tab.cells.splice(cellIdx + 1, 0, nc);
       tab.selected = cellIdx + 1;
       tab.dirty = true;
       render();
+      if (autoRun && typeof runCell === "function") runCell(cellIdx + 1);
     };
     const tLeft = document.createElement("div");
     tLeft.className = "bj-dw-group";
@@ -800,29 +858,48 @@
       searchIn,
       mkBtn("Apply", () => openInlineWrangler(cellIdx, vn, { page: 0, pageSize, search: searchIn.value, filterCol: colSel.value, sortCol: dw.sort_col, sortAsc: dw.sort_asc, includeSummary: dw.include_summary })),
       mkBtn(dw.nulls_only ? "Nulls Only*" : "Nulls Only", () => openInlineWrangler(cellIdx, vn, { page: 0, pageSize, search: searchIn.value, filterCol: colSel.value, sortCol: dw.sort_col, sortAsc: dw.sort_asc, includeSummary: dw.include_summary, nullsOnly: !dw.nulls_only }), Boolean(dw.nulls_only)),
-      mkBtn("Reset", () => openInlineWrangler(cellIdx, vn, { page: 0, pageSize, search: "", filterCol: "", sortCol: "", sortAsc: true, includeSummary: dw.include_summary, nullsOnly: false }))
+      mkBtn("Reset", () => { dw.steps = []; dw.transposed = false; openInlineWrangler(cellIdx, vn, { page: 0, pageSize, search: "", filterCol: "", sortCol: "", sortAsc: true, includeSummary: dw.include_summary, nullsOnly: false }); })
     );
     const tRight = document.createElement("div");
     tRight.className = "bj-dw-group";
     tRight.append(
-      mkBtn("Drop NA", () => insertCode(colSel.value ? `${vn} = ${vn}.dropna(subset=[${JSON.stringify(colSel.value)}])` : `${vn} = ${vn}.dropna()`)),
-      mkBtn("Fill NA", () => {
-        const c = colSel.value;
-        insertCode(c ? `${vn}[${JSON.stringify(c)}] = ${vn}[${JSON.stringify(c)}].fillna(${vn}[${JSON.stringify(c)}].median())` : `${vn} = ${vn}.fillna(${vn}.median(numeric_only=True))`);
-      }),
-      mkBtn("Dedup", () => insertCode(colSel.value ? `${vn} = ${vn}.drop_duplicates(subset=[${JSON.stringify(colSel.value)}])` : `${vn} = ${vn}.drop_duplicates()`)),
       mkBtn("Trim", () => {
         const c = colSel.value;
-        insertCode(c ? `${vn}[${JSON.stringify(c)}] = ${vn}[${JSON.stringify(c)}].astype(str).str.strip()` : `for _c in ${vn}.select_dtypes(include="object").columns:\n    ${vn}[_c] = ${vn}[_c].astype(str).str.strip()`);
+        addStep(c ? `Trim(${c})` : "Trim WS", c ? `df_w[${JSON.stringify(c)}] = df_w[${JSON.stringify(c)}].astype(str).str.strip()` : `for _c in df_w.select_dtypes(include="object").columns:\n    df_w[_c] = df_w[_c].astype(str).str.strip()`, "trim", c);
+      }),
+      mkBtn("Drop NA", () => {
+        const c = colSel.value;
+        addStep(c ? `Drop NA(${c})` : "Drop NA", c ? `df_w = df_w.dropna(subset=[${JSON.stringify(c)}])` : `df_w = df_w.dropna()`, "drop_na", c);
+      }),
+      mkBtn("Fill NA", () => {
+        const c = colSel.value;
+        addStep(c ? `Fill NA(${c})` : "Fill NA (med)", c ? `df_w[${JSON.stringify(c)}] = df_w[${JSON.stringify(c)}].fillna(df_w[${JSON.stringify(c)}].median())` : `df_w = df_w.fillna(df_w.median(numeric_only=True))`, "fill_na", c);
+      }),
+      mkBtn("Dedup", () => {
+        const c = colSel.value;
+        addStep(c ? `Dedup(${c})` : "Dedup", c ? `df_w = df_w.drop_duplicates(subset=[${JSON.stringify(c)}])` : `df_w = df_w.drop_duplicates()`, "dedup", c);
       }),
       mkBtn("One-Hot", () => {
         const c = colSel.value;
-        insertCode(c ? `${vn} = pd.get_dummies(${vn}, columns=[${JSON.stringify(c)}], dtype=int)` : `${vn} = pd.get_dummies(${vn}, dtype=int)`);
+        addStep(c ? `One-Hot(${c})` : "One-Hot", c ? `df_w = pd.get_dummies(df_w, columns=[${JSON.stringify(c)}], dtype=int)` : `df_w = pd.get_dummies(df_w, dtype=int)`, "one_hot", c);
+      }),
+      mkBtn("Ordinal", () => {
+        const c = colSel.value;
+        addStep(c ? `Ordinal(${c})` : "Ordinal", c ? `df_w[${JSON.stringify(c)}] = pd.Categorical(df_w[${JSON.stringify(c)}]).codes` : `for _c in df_w.select_dtypes(include="object").columns: df_w[_c] = pd.Categorical(df_w[_c]).codes`, "ordinal", c);
       }),
       mkBtn("Scale 0-1", () => {
         const c = colSel.value;
-        insertCode(c ? `${vn}[${JSON.stringify(c)}] = (${vn}[${JSON.stringify(c)}] - ${vn}[${JSON.stringify(c)}].min()) / (${vn}[${JSON.stringify(c)}].max() - ${vn}[${JSON.stringify(c)}].min())` : `_num = ${vn}.select_dtypes(include="number").columns\n${vn}[_num] = (${vn}[_num] - ${vn}[_num].min()) / (${vn}[_num].max() - ${vn}[_num].min())`);
-      })
+        addStep(c ? `Scale 0-1(${c})` : "Scale 0-1", c ? `df_w[${JSON.stringify(c)}] = (df_w[${JSON.stringify(c)}] - df_w[${JSON.stringify(c)}].min()) / (df_w[${JSON.stringify(c)}].max() - df_w[${JSON.stringify(c)}].min())` : `_num = df_w.select_dtypes(include="number").columns\ndf_w[_num] = (df_w[_num] - df_w[_num].min()) / (df_w[_num].max() - df_w[_num].min())`, "scale_01", c);
+      }),
+      mkBtn("StdScale", () => {
+        const c = colSel.value;
+        addStep(c ? `StdScale(${c})` : "StdScale", c ? `df_w[${JSON.stringify(c)}] = (df_w[${JSON.stringify(c)}] - df_w[${JSON.stringify(c)}].mean()) / df_w[${JSON.stringify(c)}].std()` : `_num = df_w.select_dtypes(include="number").columns\ndf_w[_num] = (df_w[_num] - df_w[_num].mean()) / df_w[_num].std()`, "std_scale", c);
+      }),
+      mkBtn("Log1p", () => {
+        const c = colSel.value;
+        addStep(c ? `Log1p(${c})` : "Log1p", c ? `import numpy as np; df_w[${JSON.stringify(c)}] = np.log1p(df_w[${JSON.stringify(c)}].clip(lower=0))` : `import numpy as np; _num = df_w.select_dtypes(include="number").columns; df_w[_num] = np.log1p(df_w[_num].clip(lower=0))`, "log1p", c);
+      }),
+      mkBtn("+ Derive Col", () => { dw.derive_open = !dw.derive_open; render(); }, Boolean(dw.derive_open))
     );
     tbar.append(tLeft, tRight);
 
@@ -878,20 +955,397 @@
         box.append(tbl, plist);
         body.appendChild(box);
       }
-    } else if (viewMode === "code") {
-      const lines = [`# Reproducible Data Wrangler pipeline for ${vn}`, `df_w = ${vn}.copy()`];
-      if (dw.search) {
-        if (dw.filter_col) {
-          lines.push(`df_w = df_w[df_w[${JSON.stringify(dw.filter_col)}].astype(str).str.contains(${JSON.stringify(dw.search)}, case=False, na=False)]`);
-        } else {
-          lines.push(`df_w = df_w[df_w.astype(str).apply(lambda r: ${JSON.stringify(dw.search.toLowerCase())} in " ".join(r.values).lower(), axis=1)]`);
+    } else if (viewMode === "charts") {
+      const chWrap = document.createElement("div");
+      chWrap.className = "bj-dw-code-wrap";
+      const fmtTick = (v) => {
+        if (!Number.isFinite(v)) return "";
+        const a = Math.abs(v);
+        if (a >= 1e6) return (v / 1e6).toFixed(1) + "M";
+        if (a >= 1e3) return (v / 1e3).toFixed(1) + "k";
+        if (a >= 10) return v.toFixed(0);
+        return v.toFixed(2);
+      };
+      const palette = ["#2563eb", "#10b981", "#f59e0b", "#ef4444", "#8b5cf6", "#06b6d4", "#ec4899", "#84cc16"];
+      const numCols = cols.filter((c) => /^(int|float|uint|double)/.test(String(c.dtype || "").toLowerCase()));
+      const cType = dw.chart_type || "scatter";
+      const xCol = dw.chart_x || (numCols[0] ? numCols[0].name : (cols[0] ? cols[0].name : ""));
+      const yCol = dw.chart_y || (numCols[1] ? numCols[1].name : xCol);
+      const hueCol = dw.chart_hue || "";
+      const logX = Boolean(dw.chart_log_x);
+      const logY = Boolean(dw.chart_log_y);
+      const showTrend = dw.chart_trend !== false;
+      if (!dw.chart_hidden_cats) dw.chart_hidden_cats = [];
+
+      const fetchChart = () => {
+        dw.chart_loading = true;
+        render();
+        rpc("chart_data", { var_name: vn, chart_type: cType, x_col: xCol, y_col: yCol, hue_col: hueCol, log_x: logX, log_y: logY, trendline: showTrend, max_points: 5000 })
+          .then((r) => { dw.chart_data = (r && r.ok && r.result) ? r.result : null; dw.chart_loading = false; render(); })
+          .catch(() => { dw.chart_loading = false; render(); });
+      };
+      const chartKey = `${cType}|${xCol}|${yCol}|${hueCol}|${logX}|${logY}|${showTrend}`;
+      if (dw.chart_key !== chartKey && !dw.chart_loading) {
+        dw.chart_key = chartKey;
+        fetchChart();
+      }
+
+      const chBar = document.createElement("div");
+      chBar.className = "bj-dw-group";
+      const tSel = document.createElement("select"); tSel.className = "bj-dw-select";
+      [["scatter", "Scatter"], ["hist", "Histogram + KDE"], ["box", "Box Plot"], ["bar", "Bar (Mean/Count)"], ["line", "Line"], ["hexbin", "2D Density / Hexbin"]].forEach(([v, l]) => {
+        const o = document.createElement("option"); o.value = v; o.textContent = l; if (v === cType) o.selected = true; tSel.appendChild(o);
+      });
+      tSel.addEventListener("change", () => { dw.chart_type = tSel.value; dw.chart_key = ""; render(); });
+      const mkColSel = (val, allowEmpty, emptyLbl, onCh) => {
+        const s = document.createElement("select"); s.className = "bj-dw-select";
+        if (allowEmpty) { const eo = document.createElement("option"); eo.value = ""; eo.textContent = emptyLbl; s.appendChild(eo); }
+        cols.forEach((c) => { const o = document.createElement("option"); o.value = c.name; o.textContent = c.name; if (c.name === val) o.selected = true; s.appendChild(o); });
+        s.addEventListener("change", () => { onCh(s.value); dw.chart_key = ""; render(); });
+        return s;
+      };
+      const mkChk = (lbl, checked, onCh) => {
+        const l = document.createElement("label"); l.className = "bj-dw-chk";
+        const i = document.createElement("input"); i.type = "checkbox"; i.checked = checked;
+        i.addEventListener("change", () => { onCh(i.checked); dw.chart_key = ""; render(); });
+        l.append(i, document.createTextNode(" " + lbl));
+        return l;
+      };
+      const snsCode = cType === "scatter"
+        ? `import seaborn as sns, matplotlib.pyplot as plt\nsns.scatterplot(data=${vn}, x=${JSON.stringify(xCol)}, y=${JSON.stringify(yCol)}${hueCol ? `, hue=${JSON.stringify(hueCol)}` : ""}, alpha=0.6, s=22)${logX ? "\nplt.xscale('log')" : ""}${logY ? "\nplt.yscale('log')" : ""}\nplt.show()`
+        : cType === "hist"
+          ? `import seaborn as sns, matplotlib.pyplot as plt\nsns.histplot(data=${vn}, x=${JSON.stringify(xCol)}, kde=True, bins=24)${logX ? "\nplt.xscale('log')" : ""}\nplt.show()`
+          : cType === "box"
+            ? `import seaborn as sns, matplotlib.pyplot as plt\nsns.boxplot(data=${vn}${hueCol ? `, x=${JSON.stringify(hueCol)}` : ""}, y=${JSON.stringify(yCol)})\nplt.show()`
+            : cType === "bar"
+              ? `import seaborn as sns, matplotlib.pyplot as plt\nsns.barplot(data=${vn}, x=${JSON.stringify(xCol)}${yCol !== xCol ? `, y=${JSON.stringify(yCol)}` : ""})\nplt.show()`
+              : `import seaborn as sns, matplotlib.pyplot as plt\nsns.lineplot(data=${vn}, y=${JSON.stringify(xCol)})\nplt.show()`;
+
+      chBar.append(
+        tSel,
+        mkColSel(xCol, false, "", (v) => { dw.chart_x = v; }),
+        (cType === "scatter" || cType === "box" || cType === "bar" || cType === "hexbin") ? mkColSel(yCol, false, "", (v) => { dw.chart_y = v; }) : document.createTextNode(""),
+        mkColSel(hueCol, true, "Hue: None", (v) => { dw.chart_hue = v; dw.chart_hidden_cats = []; }),
+        mkChk("OLS R²", showTrend, (v) => { dw.chart_trend = v; }),
+        mkChk("Log X", logX, (v) => { dw.chart_log_x = v; }),
+        mkChk("Log Y", logY, (v) => { dw.chart_log_y = v; }),
+        mkBtn("Copy Seaborn Code", () => { if (navigator.clipboard) navigator.clipboard.writeText(snsCode); els.statusMsg.textContent = "Copied Seaborn/Matplotlib code"; })
+      );
+
+      const stage = document.createElement("div");
+      stage.className = "bj-chart-stage";
+      const cd = dw.chart_data;
+      if (dw.chart_loading || !cd) {
+        stage.innerHTML = `<div class="bj-dw-empty">Computing full-dataset chart across ${total.toLocaleString()} rows...</div>`;
+      } else {
+        const W = 740, H = 310, ml = 58, mr = 24, mt = 24, mb = 44;
+        const pw = W - ml - mr, ph = H - mt - mb;
+        const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+        svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+        svg.setAttribute("class", "bj-chart-svg");
+        const tip = document.createElement("div");
+        tip.className = "bj-chart-tip";
+        tip.hidden = true;
+        const showTip = (ev, html) => {
+          tip.innerHTML = html; tip.hidden = false;
+          const r = stage.getBoundingClientRect();
+          tip.style.left = Math.min(r.width - 180, Math.max(8, ev.clientX - r.left + 12)) + "px";
+          tip.style.top = Math.max(8, ev.clientY - r.top - 36) + "px";
+        };
+        const hideTip = () => { tip.hidden = true; };
+
+        const addAxes = (x0, x1, y0, y1, xl, yl) => {
+          let g = `<rect x="${ml}" y="${mt}" width="${pw}" height="${ph}" fill="var(--bg-surface)" stroke="var(--border)"/>`;
+          for (let i = 0; i <= 4; i++) {
+            const yy = mt + (i / 4) * ph;
+            const yv = y1 - (i / 4) * (y1 - y0);
+            g += `<line x1="${ml}" y1="${yy.toFixed(1)}" x2="${ml + pw}" y2="${yy.toFixed(1)}" stroke="var(--border)" stroke-dasharray="3,3"/>`;
+            g += `<text x="${ml - 7}" y="${(yy + 4).toFixed(1)}" text-anchor="end" font-size="10" fill="var(--ink-muted)">${fmtTick(yv)}</text>`;
+            const xx = ml + (i / 4) * pw;
+            const xv = x0 + (i / 4) * (x1 - x0);
+            g += `<line x1="${xx.toFixed(1)}" y1="${mt}" x2="${xx.toFixed(1)}" y2="${mt + ph}" stroke="var(--border)" stroke-dasharray="3,3"/>`;
+            g += `<text x="${xx.toFixed(1)}" y="${mt + ph + 15}" text-anchor="middle" font-size="10" fill="var(--ink-muted)">${fmtTick(xv)}</text>`;
+          }
+          g += `<text x="${ml + pw / 2}" y="${H - 8}" text-anchor="middle" font-size="11" font-weight="600" fill="var(--ink)">${escapeHtml(xl)}</text>`;
+          g += `<text x="15" y="${mt + ph / 2}" text-anchor="middle" font-size="11" font-weight="600" fill="var(--ink)" transform="rotate(-90 15 ${mt + ph / 2})">${escapeHtml(yl)}</text>`;
+          return g;
+        };
+
+        if (cType === "scatter" && Array.isArray(cd.points) && cd.points.length) {
+          const cats = cd.categories || [];
+          const visPts = cd.points.filter((p) => !p[2] || !dw.chart_hidden_cats.includes(p[2]));
+          const xs = visPts.map((p) => p[0]), ys = visPts.map((p) => p[1]);
+          const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
+          const sx = (v) => ml + ((v - x0) / Math.max(1e-9, x1 - x0)) * pw;
+          const sy = (v) => mt + ph - ((v - y0) / Math.max(1e-9, y1 - y0)) * ph;
+          let inner = addAxes(x0, x1, y0, y1, `${cd.x_col}${logX ? " (log10)" : ""}`, `${cd.y_col}${logY ? " (log10)" : ""}`);
+          visPts.forEach((p, idx) => {
+            const ci = cats.length ? Math.max(0, cats.indexOf(p[2])) : 0;
+            const col = palette[ci % palette.length];
+            inner += `<circle class="bj-pt" data-i="${idx}" cx="${sx(p[0]).toFixed(1)}" cy="${sy(p[1]).toFixed(1)}" r="2.7" fill="${col}" opacity="0.62"/>`;
+          });
+          if (showTrend && cd.trend) {
+            const ty0 = cd.trend.slope * x0 + cd.trend.intercept;
+            const ty1 = cd.trend.slope * x1 + cd.trend.intercept;
+            inner += `<line x1="${sx(x0).toFixed(1)}" y1="${sy(ty0).toFixed(1)}" x2="${sx(x1).toFixed(1)}" y2="${sy(ty1).toFixed(1)}" stroke="#ef4444" stroke-width="2" stroke-dasharray="5,3"/>`;
+            inner += `<rect x="${ml + pw - 96}" y="${mt + 8}" width="88" height="22" rx="4" fill="rgba(17,24,39,0.82)"/><text x="${ml + pw - 52}" y="${mt + 23}" text-anchor="middle" font-size="11" font-weight="600" fill="#fff">R² = ${cd.trend.r2}</text>`;
+          }
+          svg.innerHTML = inner;
+          svg.addEventListener("mousemove", (ev) => {
+            const t = ev.target;
+            if (t && t.classList && t.classList.contains("bj-pt")) {
+              const p = visPts[Number(t.dataset.i)];
+              showTip(ev, `<strong>Row #${escapeHtml(p[3])}</strong><br/>${escapeHtml(cd.x_col)}: ${fmtTick(p[0])}<br/>${escapeHtml(cd.y_col)}: ${fmtTick(p[1])}${p[2] ? `<br/>${escapeHtml(cd.hue_col)}: ${escapeHtml(p[2])}` : ""}`);
+            } else hideTip();
+          });
+          svg.addEventListener("mouseleave", hideTip);
+          if (cats.length) {
+            const leg = document.createElement("div"); leg.className = "bj-chart-legend";
+            cats.forEach((cat, i) => {
+              const hidden = dw.chart_hidden_cats.includes(cat);
+              const chip = document.createElement("button"); chip.type = "button";
+              chip.className = "bj-leg-chip" + (hidden ? " off" : "");
+              chip.innerHTML = `<span class="bj-leg-dot" style="background:${palette[i % palette.length]}"></span>${escapeHtml(cat)}`;
+              chip.addEventListener("click", () => {
+                dw.chart_hidden_cats = hidden ? dw.chart_hidden_cats.filter((c) => c !== cat) : [...dw.chart_hidden_cats, cat];
+                render();
+              });
+              leg.appendChild(chip);
+            });
+            chWrap.append(chBar, leg, stage);
+            stage.append(svg, tip);
+            body.appendChild(chWrap);
+            chWrap._done = true;
+          }
+        } else if (cType === "hist" && Array.isArray(cd.bins)) {
+          const edges = cd.edges || [0, 1];
+          const x0 = edges[0], x1 = edges[edges.length - 1], y1 = Math.max(1, ...cd.bins);
+          let inner = addAxes(x0, x1, 0, y1, `${cd.x_col}${logX ? " (log10)" : ""}`, "Count");
+          const bw = pw / Math.max(1, cd.bins.length);
+          cd.bins.forEach((v, i) => {
+            const bh = (v / y1) * ph;
+            inner += `<rect class="bj-bar" data-i="${i}" x="${(ml + i * bw + 1).toFixed(1)}" y="${(mt + ph - bh).toFixed(1)}" width="${Math.max(2, bw - 2).toFixed(1)}" height="${bh.toFixed(1)}" rx="2" fill="var(--accent)" opacity="0.72"/>`;
+          });
+          if (Array.isArray(cd.kde) && cd.kde.length) {
+            const d = cd.kde.map(([kx, ky], i) => `${i === 0 ? "M" : "L"}${(ml + ((kx - x0) / Math.max(1e-9, x1 - x0)) * pw).toFixed(1)},${(mt + ph - (ky / y1) * ph).toFixed(1)}`).join(" ");
+            inner += `<path d="${d}" fill="none" stroke="#ef4444" stroke-width="2.2"/>`;
+          }
+          svg.innerHTML = inner;
+          svg.addEventListener("mousemove", (ev) => {
+            const t = ev.target;
+            if (t && t.classList && t.classList.contains("bj-bar")) {
+              const i = Number(t.dataset.i);
+              showTip(ev, `<strong>Bin ${i + 1}</strong><br/>${fmtTick(edges[i])} – ${fmtTick(edges[i + 1])}<br/>Count: ${cd.bins[i].toLocaleString()}`);
+            } else hideTip();
+          });
+          svg.addEventListener("mouseleave", hideTip);
+        } else if (cType === "box" && Array.isArray(cd.groups) && cd.groups.length) {
+          const y0 = Math.min(...cd.groups.map((g) => g.min)), y1 = Math.max(...cd.groups.map((g) => g.max));
+          const sy = (v) => mt + ph - ((v - y0) / Math.max(1e-9, y1 - y0)) * ph;
+          let inner = addAxes(0, cd.groups.length, y0, y1, cd.hue_col || "Group", cd.y_col);
+          const gw = pw / cd.groups.length;
+          cd.groups.forEach((g, i) => {
+            const cx = ml + i * gw + gw / 2, hw = Math.min(28, gw * 0.34);
+            const col = palette[i % palette.length];
+            inner += `<line x1="${cx}" y1="${sy(g.min).toFixed(1)}" x2="${cx}" y2="${sy(g.max).toFixed(1)}" stroke="${col}" stroke-width="1.5"/>`;
+            inner += `<rect class="bj-box" data-i="${i}" x="${(cx - hw).toFixed(1)}" y="${sy(g.q3).toFixed(1)}" width="${(hw * 2).toFixed(1)}" height="${Math.max(2, sy(g.q1) - sy(g.q3)).toFixed(1)}" fill="${col}" fill-opacity="0.32" stroke="${col}" stroke-width="1.8" rx="2"/>`;
+            inner += `<line x1="${(cx - hw).toFixed(1)}" y1="${sy(g.med).toFixed(1)}" x2="${(cx + hw).toFixed(1)}" y2="${sy(g.med).toFixed(1)}" stroke="${col}" stroke-width="2.4"/>`;
+            inner += `<text x="${cx}" y="${mt + ph + 15}" text-anchor="middle" font-size="9.5" fill="var(--ink-muted)">${escapeHtml(g.label)}</text>`;
+          });
+          svg.innerHTML = inner;
+          svg.addEventListener("mousemove", (ev) => {
+            const t = ev.target;
+            if (t && t.classList && t.classList.contains("bj-box")) {
+              const g = cd.groups[Number(t.dataset.i)];
+              showTip(ev, `<strong>${escapeHtml(g.label)}</strong> (n=${g.n})<br/>min:${g.min} · Q1:${g.q1}<br/>med:${g.med} · Q3:${g.q3}<br/>max:${g.max} · out:${g.outliers}`);
+            } else hideTip();
+          });
+          svg.addEventListener("mouseleave", hideTip);
+        } else if (cType === "hexbin" && Array.isArray(cd.grid)) {
+          const xe = cd.x_edges, ye = cd.y_edges, mx = Math.max(1, cd.max_count);
+          let inner = addAxes(xe[0], xe[xe.length - 1], ye[0], ye[ye.length - 1], cd.x_col, cd.y_col);
+          const cw = pw / cd.grid.length, ch = ph / cd.grid[0].length;
+          cd.grid.forEach((row, i) => row.forEach((cnt, j) => {
+            if (cnt > 0) {
+              const op = Math.min(0.95, 0.14 + (cnt / mx) * 0.85).toFixed(2);
+              inner += `<rect x="${(ml + i * cw).toFixed(1)}" y="${(mt + ph - (j + 1) * ch).toFixed(1)}" width="${cw.toFixed(1)}" height="${ch.toFixed(1)}" fill="#2563eb" opacity="${op}"><title>Count: ${cnt}</title></rect>`;
+            }
+          }));
+          svg.innerHTML = inner;
+        } else if (cType === "bar" && Array.isArray(cd.bars)) {
+          const y1 = Math.max(1, ...cd.bars.map((b) => b.val));
+          let inner = addAxes(0, cd.bars.length, 0, y1, cd.x_col, cd.y_col || "Count");
+          const bw = pw / Math.max(1, cd.bars.length);
+          cd.bars.forEach((b, i) => {
+            const bh = (b.val / y1) * ph;
+            inner += `<rect x="${(ml + i * bw + 3).toFixed(1)}" y="${(mt + ph - bh).toFixed(1)}" width="${Math.max(4, bw - 6).toFixed(1)}" height="${bh.toFixed(1)}" rx="2" fill="var(--accent)" opacity="0.82"><title>${escapeHtml(b.label)}: ${b.val}</title></rect>`;
+          });
+          svg.innerHTML = inner;
+        } else if (cType === "line" && Array.isArray(cd.series) && cd.series.length) {
+          const ys = cd.series.map((p) => p[1]);
+          const y0 = Math.min(...ys), y1 = Math.max(...ys);
+          let inner = addAxes(0, cd.sampled_from || ys.length, y0, y1, "Row Index", cd.x_col);
+          const d = cd.series.map(([rx, ry], i) => `${i === 0 ? "M" : "L"}${(ml + (i / Math.max(1, cd.series.length - 1)) * pw).toFixed(1)},${(mt + ph - ((ry - y0) / Math.max(1e-9, y1 - y0)) * ph).toFixed(1)}`).join(" ");
+          inner += `<path d="${d}" fill="none" stroke="var(--accent)" stroke-width="2"/>`;
+          svg.innerHTML = inner;
+        }
+        if (!chWrap._done) {
+          const footBar = document.createElement("div");
+          footBar.className = "bj-dw-group";
+          const sampTxt = cd.sampled_from ? `Full-dataset: ${cd.sampled_from.toLocaleString()} valid rows` : `${total.toLocaleString()} rows`;
+          const dlSvg = mkBtn("Download SVG", () => {
+            const blob = new Blob([svg.outerHTML], { type: "image/svg+xml" });
+            const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = `${vn}_${cType}.svg`; a.click();
+          });
+          footBar.append(Object.assign(document.createElement("span"), { className: "bj-dw-col-meta", textContent: sampTxt }), dlSvg);
+          stage.append(svg, tip);
+          chWrap.append(chBar, stage, footBar);
+          body.appendChild(chWrap);
         }
       }
-      if (dw.sort_col) {
-        lines.push(`df_w = df_w.sort_values(by=${JSON.stringify(dw.sort_col)}, ascending=${dw.sort_asc ? "True" : "False"})`);
+      if (!body.contains(chWrap)) { chWrap.append(chBar, stage); body.appendChild(chWrap); }
+    } else if (viewMode === "compare") {
+      const cmpWrap = document.createElement("div");
+      cmpWrap.className = "bj-dw-code-wrap";
+      const cmpBase = dw.cmp_base || vn;
+      const cmpTarget = dw.cmp_target || "__staged__";
+      const cmpSub = dw.cmp_sub || "schema";
+      const cmpColA = dw.cmp_col || "";
+      const cmpColB = dw.cmp_col_b || "";
+      const stagedCode = dw.steps.filter((s) => s.enabled).map((s) => s.code).join("\n");
+      const cmpKey = `${cmpBase}|${cmpTarget}|${stagedCode}|${cmpColA}|${cmpColB}`;
+      if (dw.cmp_key !== cmpKey && !dw.cmp_loading) {
+        dw.cmp_key = cmpKey;
+        dw.cmp_loading = true;
+        rpc("compare_data", { base_var: cmpBase, target_var: cmpTarget, staged_code: stagedCode, col_name: cmpColA, col_b: cmpColB })
+          .then((r) => { dw.cmp_data = (r && r.ok && r.result) ? r.result : null; dw.cmp_loading = false; render(); })
+          .catch(() => { dw.cmp_loading = false; render(); });
       }
-      lines.push(`df_w.head(${pageSize})`);
-      const codeStr = lines.join("\n");
+      const ctrl = document.createElement("div");
+      ctrl.className = "bj-dw-group";
+      const mkDsSelect = (selectedVal, onChange) => {
+        const s = document.createElement("select"); s.className = "bj-dw-select";
+        const rawOpt = document.createElement("option"); rawOpt.value = vn; rawOpt.textContent = `${vn} (raw)`;
+        if (selectedVal === vn) rawOpt.selected = true;
+        const stOpt = document.createElement("option"); stOpt.value = "__staged__"; stOpt.textContent = `${vn} (staged pipeline)`;
+        if (selectedVal === "__staged__") stOpt.selected = true;
+        s.append(rawOpt, stOpt);
+        ((dw.cmp_data && dw.cmp_data.df_vars) || []).forEach((v) => {
+          if (v !== vn) {
+            const o = document.createElement("option"); o.value = v; o.textContent = v;
+            if (v === selectedVal) o.selected = true;
+            s.appendChild(o);
+          }
+        });
+        s.addEventListener("change", () => { onChange(s.value); dw.cmp_key = ""; render(); });
+        return s;
+      };
+      const baseSel = mkDsSelect(cmpBase, (v) => { dw.cmp_base = v; });
+      const tgtSel = mkDsSelect(cmpTarget, (v) => { dw.cmp_target = v; });
+      const swapBtn = mkBtn("⇄ Swap", () => {
+        const oldB = cmpBase;
+        dw.cmp_base = cmpTarget;
+        dw.cmp_target = oldB;
+        dw.cmp_key = "";
+        render();
+      });
+      ctrl.append(
+        Object.assign(document.createElement("span"), { className: "bj-dw-col-meta", textContent: "Baseline:" }),
+        baseSel,
+        swapBtn,
+        Object.assign(document.createElement("span"), { className: "bj-dw-col-meta", textContent: "Target:" }),
+        tgtSel,
+        mkBtn("Schema & Stats Diff", () => { dw.cmp_sub = "schema"; render(); }, cmpSub === "schema"),
+        mkBtn("Distribution Overlay", () => { dw.cmp_sub = "dist"; render(); }, cmpSub === "dist"),
+        mkBtn("Row & Cell Diffs", () => { dw.cmp_sub = "rows"; render(); }, cmpSub === "rows")
+      );
+      cmpWrap.appendChild(ctrl);
+
+      const d = dw.cmp_data;
+      if (dw.cmp_loading || !d) {
+        cmpWrap.appendChild(Object.assign(document.createElement("div"), { className: "bj-dw-empty", textContent: "Computing side-by-side dataset diff..." }));
+      } else {
+        const bk = d.base_kpi, tk = d.tgt_kpi;
+        const deltaBadge = (a, b, unit = "") => {
+          const df = Number((b - a).toFixed(2));
+          if (df === 0) return `<span class="bj-delta same">no change</span>`;
+          const cls = df > 0 ? "pos" : "neg";
+          return `<span class="bj-delta ${cls}">${df > 0 ? "+" : ""}${df}${unit}</span>`;
+        };
+        const kpi = document.createElement("div"); kpi.className = "bj-kpi-strip";
+        kpi.innerHTML = `<div class="bj-kpi-card"><div class="bj-kpi-lbl">Rows</div><div class="bj-kpi-val">${bk.rows.toLocaleString()} → ${tk.rows.toLocaleString()}</div>${deltaBadge(bk.rows, tk.rows)}</div>`
+          + `<div class="bj-kpi-card"><div class="bj-kpi-lbl">Columns</div><div class="bj-kpi-val">${bk.cols} → ${tk.cols}</div>${deltaBadge(bk.cols, tk.cols)}</div>`
+          + `<div class="bj-kpi-card"><div class="bj-kpi-lbl">Total Nulls</div><div class="bj-kpi-val">${bk.nulls.toLocaleString()} → ${tk.nulls.toLocaleString()}</div>${deltaBadge(bk.nulls, tk.nulls)}</div>`
+          + `<div class="bj-kpi-card"><div class="bj-kpi-lbl">Memory</div><div class="bj-kpi-val">${bk.mem_mb} MB → ${tk.mem_mb} MB</div>${deltaBadge(bk.mem_mb, tk.mem_mb, " MB")}</div>`;
+        cmpWrap.appendChild(kpi);
+
+        if (cmpSub === "dist" && d.overlay) {
+          const ov = d.overlay;
+          const colBar = document.createElement("div"); colBar.className = "bj-dw-group";
+          const colSelA = document.createElement("select"); colSelA.className = "bj-dw-select";
+          (d.num_cols_b || d.num_cols || []).forEach((cn) => { const o = document.createElement("option"); o.value = cn; o.textContent = cn; if (cn === ov.col) o.selected = true; colSelA.appendChild(o); });
+          colSelA.addEventListener("change", () => { dw.cmp_col = colSelA.value; dw.cmp_key = ""; render(); });
+          const colSelB = document.createElement("select"); colSelB.className = "bj-dw-select";
+          (d.num_cols_t || d.num_cols || []).forEach((cn) => { const o = document.createElement("option"); o.value = cn; o.textContent = cn; if (cn === ov.col_b) o.selected = true; colSelB.appendChild(o); });
+          colSelB.addEventListener("change", () => { dw.cmp_col_b = colSelB.value; dw.cmp_key = ""; render(); });
+          colBar.append(
+            Object.assign(document.createElement("span"), { className: "bj-dw-col-meta", textContent: "Col A (Baseline):" }),
+            colSelA,
+            Object.assign(document.createElement("span"), { className: "bj-dw-col-meta", textContent: "vs Col B (Target):" }),
+            colSelB
+          );
+          const leg = document.createElement("div"); leg.className = "bj-chart-legend";
+          leg.innerHTML = `<span class="bj-leg-chip"><span class="bj-leg-dot" style="background:rgba(37,99,235,0.85)"></span>Baseline: ${escapeHtml(ov.col)}</span>`
+            + `<span class="bj-leg-chip"><span class="bj-leg-dot" style="background:rgba(16,185,129,0.85)"></span>Target: ${escapeHtml(ov.col_b || ov.col)}</span>`;
+          cmpWrap.append(colBar, leg);
+
+          const W = 740, H = 260, ml = 54, mr = 20, mt = 18, mb = 40;
+          const pw = W - ml - mr, ph = H - mt - mb;
+          const mx = Math.max(1, ...ov.base_bins, ...ov.tgt_bins);
+          const edges = ov.edges || [0, 1];
+          const e0 = edges[0], e1 = edges[edges.length - 1];
+          const fmtTick = (v) => { const a = Math.abs(v); return a >= 1e6 ? (v / 1e6).toFixed(1) + "M" : a >= 1e3 ? (v / 1e3).toFixed(1) + "k" : a >= 10 ? v.toFixed(0) : v.toFixed(2); };
+          let grid = `<rect x="${ml}" y="${mt}" width="${pw}" height="${ph}" fill="var(--bg-surface)" stroke="var(--border)"/>`;
+          for (let i = 0; i <= 4; i++) {
+            const yy = mt + (i / 4) * ph, yv = mx * (1 - i / 4);
+            grid += `<line x1="${ml}" y1="${yy.toFixed(1)}" x2="${ml + pw}" y2="${yy.toFixed(1)}" stroke="var(--border)" stroke-dasharray="3,3"/>`;
+            grid += `<text x="${ml - 7}" y="${(yy + 4).toFixed(1)}" text-anchor="end" font-size="10" fill="var(--ink-muted)">${fmtTick(yv)}</text>`;
+            const xx = ml + (i / 4) * pw, xv = e0 + (i / 4) * (e1 - e0);
+            grid += `<line x1="${xx.toFixed(1)}" y1="${mt}" x2="${xx.toFixed(1)}" y2="${mt + ph}" stroke="var(--border)" stroke-dasharray="3,3"/>`;
+            grid += `<text x="${xx.toFixed(1)}" y="${mt + ph + 15}" text-anchor="middle" font-size="10" fill="var(--ink-muted)">${fmtTick(xv)}</text>`;
+          }
+          const bw = pw / ov.base_bins.length;
+          const bars = ov.base_bins.map((b, i) => {
+            const t = ov.tgt_bins[i];
+            const bh = (b / mx) * ph, th = (t / mx) * ph;
+            return `<rect x="${(ml + i * bw + 1).toFixed(1)}" y="${(mt + ph - bh).toFixed(1)}" width="${Math.max(2, bw - 2).toFixed(1)}" height="${bh.toFixed(1)}" fill="rgba(37,99,235,0.45)"><title>Base [${fmtTick(edges[i])}–${fmtTick(edges[i + 1])}]: ${b}</title></rect>`
+              + `<rect x="${(ml + i * bw + 1).toFixed(1)}" y="${(mt + ph - th).toFixed(1)}" width="${Math.max(2, bw - 2).toFixed(1)}" height="${th.toFixed(1)}" fill="rgba(16,185,129,0.45)"><title>Target [${fmtTick(edges[i])}–${fmtTick(edges[i + 1])}]: ${t}</title></rect>`;
+          }).join("");
+          const box = document.createElement("div");
+          box.innerHTML = `<svg viewBox="0 0 ${W} ${H}" class="bj-chart-svg">${grid}${bars}<text x="${ml + pw / 2}" y="${H - 6}" text-anchor="middle" font-size="11" font-weight="600" fill="var(--ink)">${escapeHtml(ov.col)} vs ${escapeHtml(ov.col_b || ov.col)}</text><text x="14" y="${mt + ph / 2}" text-anchor="middle" font-size="11" font-weight="600" fill="var(--ink)" transform="rotate(-90 14 ${mt + ph / 2})">Count</text></svg>`;
+          cmpWrap.appendChild(box);
+        } else if (cmpSub === "rows") {
+          const rbox = document.createElement("div");
+          if (!d.row_diffs || !d.row_diffs.length) {
+            rbox.innerHTML = `<div class="bj-dw-empty">No row/cell differences in sample (apply a Wrangler step to see live inline diffs).</div>`;
+          } else {
+            rbox.innerHTML = `<table class="bj-dw-table"><thead><tr><th>Row</th><th>Status</th><th>Changes (old → new)</th></tr></thead><tbody>`
+              + d.row_diffs.map((rd) => `<tr class="${rd.kind === "dropped" ? "bj-row-dropped" : ""}"><td>${escapeHtml(rd.row)}</td><td>${escapeHtml(rd.kind)}</td><td>${rd.changes.map((c) => `<strong>${escapeHtml(c.col)}</strong>: <span class="bj-diff-old">${escapeHtml(c.before)}</span> → <span class="bj-diff-new">${escapeHtml(c.after)}</span>`).join(" · ") || "—"}</td></tr>`).join("")
+              + `</tbody></table>`;
+          }
+          cmpWrap.appendChild(rbox);
+        } else {
+          const stbl = document.createElement("table");
+          stbl.className = "bj-dw-table";
+          stbl.innerHTML = `<thead><tr><th>Column</th><th>Status</th><th>Dtype</th><th>Null %</th><th>Mean (Base → Tgt)</th><th>Std</th></tr></thead><tbody>`
+            + d.schema.map((sc) => `<tr><td><strong>${escapeHtml(sc.name)}</strong></td><td><span class="bj-delta ${sc.status === "added" ? "pos" : sc.status === "removed" ? "neg" : "same"}">${sc.status}</span></td><td>${escapeHtml(sc.base_dtype)} → ${escapeHtml(sc.tgt_dtype)}</td><td>${sc.base_null_pct ?? "—"}% → ${sc.tgt_null_pct ?? "—"}%</td><td>${sc.base_mean ?? "—"} → ${sc.tgt_mean ?? "—"}</td><td>${sc.base_std ?? "—"} → ${sc.tgt_std ?? "—"}</td></tr>`).join("")
+            + `</tbody>`;
+          cmpWrap.appendChild(stbl);
+        }
+      }
+      body.appendChild(cmpWrap);
+    } else if (viewMode === "code") {
+      const codeStr = buildPipelineCode();
       const cwrap = document.createElement("div");
       cwrap.className = "bj-dw-code-wrap";
       const pre = document.createElement("pre");
@@ -900,7 +1354,8 @@
       const acts = document.createElement("div");
       acts.className = "bj-dw-group";
       acts.append(
-        mkBtn("Insert as Cell", () => insertCode(codeStr)),
+        mkBtn("Insert & Run Below", () => insertCode(codeStr, true), true),
+        mkBtn("Insert as Cell", () => insertCode(codeStr, false)),
         mkBtn("Copy Code", () => { if (navigator.clipboard) navigator.clipboard.writeText(codeStr); els.statusMsg.textContent = "Copied Pandas pipeline code"; })
       );
       cwrap.append(pre, acts);
@@ -908,17 +1363,37 @@
     } else {
       const table = document.createElement("table");
       table.className = "bj-dw-table";
+      if (dw.transposed) {
+        const thead = document.createElement("thead");
+        const htr = document.createElement("tr");
+        htr.innerHTML = `<th class="bj-dw-idx">Column</th><th>Type</th>` + rows.slice(0, 8).map((_, ri) => `<th>Row ${page * pageSize + ri + 1}</th>`).join("");
+        thead.appendChild(htr);
+        const tbody = document.createElement("tbody");
+        cols.forEach((c) => {
+          const tr = document.createElement("tr");
+          tr.innerHTML = `<td class="bj-dw-idx"><strong>${escapeHtml(c.name)}</strong></td><td>${escapeHtml(c.dtype)}</td>` + rows.slice(0, 8).map((r) => `<td>${r[c.name] == null ? '<span class="bj-dw-null-pill">NULL</span>' : escapeHtml(String(r[c.name]))}</td>`).join("");
+          tbody.appendChild(tr);
+        });
+        table.append(thead, tbody);
+        body.appendChild(table);
+      } else {
+      const visCols = [...cols.filter((c) => dw.pinned_cols.includes(c.name) && !dw.hidden_cols.includes(c.name)), ...cols.filter((c) => !dw.pinned_cols.includes(c.name) && !dw.hidden_cols.includes(c.name))];
       const thead = document.createElement("thead");
       const htr = document.createElement("tr");
       const idxTh = document.createElement("th");
       idxTh.className = "bj-dw-idx";
       idxTh.textContent = "#";
       htr.appendChild(idxTh);
-      cols.forEach((c) => {
+      visCols.forEach((c) => {
         const th = document.createElement("th");
         const arrow = dw.sort_col === c.name ? (dw.sort_asc ? " ▲" : " ▼") : "";
+        const pinMark = dw.pinned_cols.includes(c.name) ? " 📌" : "";
         const np = total > 0 ? ((Number(c.nulls || 0) / total) * 100).toFixed(0) : "0";
-        th.innerHTML = `${escapeHtml(c.name)}${arrow}<span class="bj-dw-col-meta">${escapeHtml(c.dtype)} · ${c.nulls || 0} null (${np}%)</span>${buildSparkSvg(c.profile)}`;
+        const dtLow = String(c.dtype || "").toLowerCase();
+        const dtKind = /^(int|float|uint|double)/.test(dtLow) ? "num" : /date|time/.test(dtLow) ? "date" : "str";
+        const dtLabel = dtKind === "num" ? "num" : dtKind === "date" ? "date" : "str";
+        th.title = `${c.name} (${c.dtype}) — Click to sort`;
+        th.innerHTML = `<span class="bj-dw-col-title">${escapeHtml(c.name)}${pinMark}${arrow}</span><span class="bj-dw-dtype-badge bj-dw-dt-${dtKind}">${dtLabel}</span><span class="bj-dw-col-meta">${c.nulls || 0} null (${np}%)</span>${buildSparkSvg(c.profile)}`;
         th.addEventListener("click", () => {
           const nextAsc = dw.sort_col === c.name ? !dw.sort_asc : true;
           openInlineWrangler(cellIdx, vn, { page: 0, pageSize, search: dw.search, filterCol: dw.filter_col, sortCol: c.name, sortAsc: nextAsc, includeSummary: dw.include_summary, viewMode: "grid" });
@@ -934,19 +1409,47 @@
         itd.className = "bj-dw-idx";
         itd.textContent = String(page * pageSize + ri + 1);
         tr.appendChild(itd);
-        cols.forEach((c) => {
+        visCols.forEach((c) => {
           const td = document.createElement("td");
           const raw = r[c.name];
-          const isNull = raw == null || raw === "NaN" || raw === "nan";
+          const isNull = raw == null || raw === "NaN" || raw === "nan" || raw === "";
+          const dtLow = String(c.dtype || "").toLowerCase();
+          const isNum = /^(int|float|uint|double)/.test(dtLow);
+          if (isNum) td.classList.add("bj-dw-num");
           if (isNull) {
-            td.className = "bj-dw-null";
-            td.textContent = "NaN";
+            td.classList.add("bj-dw-null");
+            td.innerHTML = '<span class="bj-dw-null-pill">NULL</span>';
           } else {
-            td.textContent = String(raw);
-            td.title = "Click to copy value";
-            td.addEventListener("click", () => {
+            td.textContent = isNum && typeof raw === "number" && !Number.isInteger(raw) ? raw.toFixed(4).replace(/\.?0+$/, "") : String(raw);
+            td.title = `${String(raw)} (double-click to edit)`;
+            td.addEventListener("click", (ev) => {
+              if (ev.shiftKey && dw._selCol === c.name) {
+                const vals = rows.map((rr) => rr[c.name]).filter((v) => v != null && v !== "");
+                const nums = vals.map(Number).filter((n) => Number.isFinite(n));
+                const stats = nums.length ? `Count:${vals.length} · Sum:${nums.reduce((a, b) => a + b, 0).toFixed(2)} · Mean:${(nums.reduce((a, b) => a + b, 0) / nums.length).toFixed(2)} · Min:${Math.min(...nums)} · Max:${Math.max(...nums)}` : `Count:${vals.length} · Distinct:${new Set(vals).size}`;
+                els.statusMsg.textContent = `${c.name} → ${stats}`;
+                return;
+              }
+              dw._selCol = c.name;
+              table.querySelectorAll(".bj-dw-selected").forEach((el) => el.classList.remove("bj-dw-selected"));
+              td.classList.add("bj-dw-selected");
               if (navigator.clipboard) navigator.clipboard.writeText(String(raw));
-              els.statusMsg.textContent = `Copied: ${String(raw).slice(0, 40)}`;
+              els.statusMsg.textContent = `R${page * pageSize + ri + 1} · ${c.name} = ${String(raw).slice(0, 60)} (copied)`;
+            });
+            td.addEventListener("dblclick", () => {
+              const inp = document.createElement("input");
+              inp.type = "text"; inp.value = String(raw); inp.className = "bj-dw-input"; inp.style.width = "100%";
+              td.textContent = ""; td.appendChild(inp); inp.focus();
+              const commit = () => {
+                const nv = inp.value;
+                if (nv !== String(raw)) {
+                  r[c.name] = isNum && !Number.isNaN(Number(nv)) ? Number(nv) : nv;
+                  const pyVal = isNum && !Number.isNaN(Number(nv)) ? nv : JSON.stringify(nv);
+                  addStep(`Edit[${page * pageSize + ri},${c.name}]`, `df_w.loc[${page * pageSize + ri}, ${JSON.stringify(c.name)}] = ${pyVal}`, "cell_edit", c.name);
+                } else { render(); }
+              };
+              inp.addEventListener("keydown", (e) => { if (e.key === "Enter") commit(); if (e.key === "Escape") render(); });
+              inp.addEventListener("blur", commit);
             });
           }
           tr.appendChild(td);
@@ -955,6 +1458,7 @@
       });
       table.append(thead, tbody);
       body.appendChild(table);
+      }
     }
 
     const foot = document.createElement("div");
@@ -976,10 +1480,103 @@
     psSel.addEventListener("change", () => openInlineWrangler(cellIdx, vn, { page: 0, pageSize: Number(psSel.value), search: dw.search, filterCol: dw.filter_col, sortCol: dw.sort_col, sortAsc: dw.sort_asc, includeSummary: dw.include_summary }));
     const prev = mkBtn("Prev", () => { if (page > 0) openInlineWrangler(cellIdx, vn, { page: page - 1, pageSize, search: dw.search, filterCol: dw.filter_col, sortCol: dw.sort_col, sortAsc: dw.sort_asc, includeSummary: dw.include_summary }); });
     const next = mkBtn("Next", () => { if (page + 1 < totalPages) openInlineWrangler(cellIdx, vn, { page: page + 1, pageSize, search: dw.search, filterCol: dw.filter_col, sortCol: dw.sort_col, sortAsc: dw.sort_asc, includeSummary: dw.include_summary }); });
-    nav.append(psSel, prev, next);
+    nav.append(mkBtn("Copy CSV", () => copyAs("csv")), mkBtn("Copy MD", () => copyAs("md")), mkBtn("Copy JSON", () => copyAs("json")), psSel, prev, next);
     foot.append(info, nav);
 
-    wrap.append(bar, tbar, body, foot);
+    wrap.append(bar, tbar);
+
+    // Automated Data Health & ML Readiness Alert Strip
+    if (!dw.health_dismissed && total > 0) {
+      const highNullCols = cols.filter((c) => Number(c.nulls || 0) / total > 0.05);
+      if (highNullCols.length > 0) {
+        const strip = document.createElement("div");
+        strip.className = "bj-dw-bar bj-dw-health";
+        strip.innerHTML = `<span><strong>Health Alert:</strong> ${highNullCols.map((c) => `${escapeHtml(c.name)} (${((c.nulls / total) * 100).toFixed(1)}% null)`).slice(0, 3).join(", ")}</span>`;
+        const hBtns = document.createElement("div");
+        hBtns.className = "bj-dw-group";
+        hBtns.append(
+          mkBtn("Fix: Fill Median", () => addStep("Fill NA (med)", `df_w = df_w.fillna(df_w.median(numeric_only=True))`, "fill_na")),
+          mkBtn("×", () => { dw.health_dismissed = true; render(); })
+        );
+        strip.appendChild(hBtns);
+        wrap.appendChild(strip);
+      }
+    }
+
+    // Pipeline Steps Bar
+    if (dw.steps.length > 0) {
+      const sbar = document.createElement("div");
+      sbar.className = "bj-dw-bar bj-dw-steps";
+      sbar.innerHTML = `<span class="bj-dw-col-meta"><strong>Pipeline:</strong></span>`;
+      const sgrp = document.createElement("div");
+      sgrp.className = "bj-dw-group";
+      dw.steps.forEach((st, idx) => {
+        const pill = document.createElement("span");
+        pill.className = "bj-step-pill" + (st.enabled ? " on" : "");
+        pill.innerHTML = `${idx + 1}. ${escapeHtml(st.label)} ${st.enabled ? "✓" : "○"}`;
+        pill.style.cursor = "pointer";
+        pill.addEventListener("click", () => { st.enabled = !st.enabled; render(); });
+        const rm = mkBtn("×", () => { dw.steps.splice(idx, 1); render(); });
+        sgrp.append(pill, rm);
+      });
+      sbar.appendChild(sgrp);
+      wrap.appendChild(sbar);
+    }
+
+    // Column Manager Drawer
+    if (dw.cols_drawer_open) {
+      const cd = document.createElement("div");
+      cd.className = "bj-dw-bar bj-dw-steps";
+      const grp = document.createElement("div");
+      grp.className = "bj-dw-group";
+      cols.forEach((c) => {
+        const hidden = dw.hidden_cols.includes(c.name);
+        const pinned = dw.pinned_cols.includes(c.name);
+        grp.append(
+          mkBtn(`${hidden ? "○" : "✓"} ${c.name}`, () => {
+            dw.hidden_cols = hidden ? dw.hidden_cols.filter((x) => x !== c.name) : [...dw.hidden_cols, c.name];
+            render();
+          }, !hidden),
+          mkBtn("Pin", () => {
+            dw.pinned_cols = pinned ? dw.pinned_cols.filter((x) => x !== c.name) : [...dw.pinned_cols, c.name];
+            render();
+          }, pinned)
+        );
+      });
+      cd.appendChild(grp);
+      wrap.appendChild(cd);
+    }
+
+    // Derive Column by Example ("FlashFill")
+    if (dw.derive_open) {
+      const db = document.createElement("div");
+      db.className = "bj-dw-bar bj-dw-steps";
+      const nameIn = document.createElement("input"); nameIn.className = "bj-dw-input"; nameIn.placeholder = "New column name...";
+      const srcSel = document.createElement("select"); srcSel.className = "bj-dw-select";
+      cols.forEach((c) => { const o = document.createElement("option"); o.value = c.name; o.textContent = `from: ${c.name}`; srcSel.appendChild(o); });
+      const opSel = document.createElement("select"); opSel.className = "bj-dw-select";
+      [["lower", "lowercase"], ["upper", "UPPERCASE"], ["strip", "trim"], ["len", "length"], ["year", "extract year"]].forEach(([v, l]) => {
+        const o = document.createElement("option"); o.value = v; o.textContent = l; opSel.appendChild(o);
+      });
+      db.append(
+        nameIn, srcSel, opSel,
+        mkBtn("Add Derived Step", () => {
+          const nn = nameIn.value.trim() || `${srcSel.value}_${opSel.value}`;
+          const sc = srcSel.value;
+          const expr = opSel.value === "lower" ? `df_w[${JSON.stringify(sc)}].astype(str).str.lower()`
+            : opSel.value === "upper" ? `df_w[${JSON.stringify(sc)}].astype(str).str.upper()`
+              : opSel.value === "strip" ? `df_w[${JSON.stringify(sc)}].astype(str).str.strip()`
+                : opSel.value === "len" ? `df_w[${JSON.stringify(sc)}].astype(str).str.len()`
+                  : `df_w[${JSON.stringify(sc)}].astype(str).str.extract(r'(\\d{4})')[0]`;
+          addStep(`Derive:${nn}`, `df_w[${JSON.stringify(nn)}] = ${expr}`, "derive", nn);
+          dw.derive_open = false;
+        }, true),
+        mkBtn("Cancel", () => { dw.derive_open = false; render(); })
+      );
+      wrap.appendChild(db);
+    }
+
+    wrap.append(body, foot);
     return wrap;
   }
 

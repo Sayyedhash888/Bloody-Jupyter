@@ -1,4 +1,13 @@
-"""CLI launcher for the bundled native Bloody Jupyter binary."""
+"""CLI launcher for Bloody Jupyter Normal & Lite modes (v0.3.3).
+
+Symmetrical dual-backend command matrix:
+  bloody jupyter [file.ipynb]
+  bloody jupyter host [--port <u16>] [--bind <ip>] [--token <str>]
+  bloody jupyter cloud [user@host | ip:port] [--token <str>] [--direct]
+  bloody jupyter lite [file.ipynb]
+  bloody jupyter lite host [--port <u16>] [--bind <ip>] [--token <str>]
+  bloody jupyter lite cloud [user@host | ip:port] [--token <str>] [--direct]
+"""
 
 from __future__ import annotations
 
@@ -8,7 +17,18 @@ import stat
 import subprocess
 import sys
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Tuple
+
+from .bjrp import (
+    BJRP_DEFAULT_BIND,
+    BJRP_DEFAULT_PORT,
+    BJRPHost,
+    SshTunnel,
+    parse_target,
+    save_host_entry,
+)
+
+VERSION = "0.3.3"
 
 
 def _binary_name(lite: bool = False) -> str:
@@ -33,11 +53,97 @@ def _ensure_executable(path: Path) -> None:
         pass
 
 
+def _parse_host_flags(rest: List[str]) -> Tuple[str, int, Optional[str]]:
+    bind_ip = BJRP_DEFAULT_BIND
+    port = BJRP_DEFAULT_PORT
+    token: Optional[str] = None
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        if tok == "--bind" and i + 1 < len(rest):
+            bind_ip = rest[i + 1]
+            i += 2
+        elif tok == "--port" and i + 1 < len(rest):
+            port = int(rest[i + 1])
+            i += 2
+        elif tok == "--token" and i + 1 < len(rest):
+            token = rest[i + 1]
+            i += 2
+        else:
+            i += 1
+    return bind_ip, port, token
+
+
+def _parse_cloud_flags(rest: List[str]) -> Tuple[str, Optional[str], bool]:
+    target = ""
+    token: Optional[str] = None
+    direct = False
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        if tok == "--direct":
+            direct = True
+            i += 1
+        elif tok == "--token" and i + 1 < len(rest):
+            token = rest[i + 1]
+            i += 2
+        elif not tok.startswith("-") and not target:
+            target = tok
+            i += 1
+        else:
+            i += 1
+    return target, token, direct
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
+
+    if "--version" in args or "-V" in args:
+        sys.stdout.write(f"bloody-jupyter {VERSION}\n")
+        return 0
+
     is_lite = len(args) >= 2 and args[0] == "jupyter" and args[1] == "lite"
-    if is_lite:
+    sub_args = args[2:] if is_lite else (args[1:] if (args and args[0] == "jupyter") else args)
+
+    # 1. Headless VM host mode (`host` / `lite host`)
+    if sub_args and sub_args[0] == "host":
+        bind_ip, port, token = _parse_host_flags(sub_args[1:])
+        host = BJRPHost(
+            bind_ip=bind_ip,
+            port=port,
+            token=token,
+            workspace_root=os.getcwd(),
+            lite_mode=is_lite,
+        )
+        host.serve_forever(print_banner=True)
+        return 0
+
+    # 2. Remote cloud client mode (`cloud` / `lite cloud`)
+    tunnel: Optional[SshTunnel] = None
+    cloud_env: dict[str, str] = {}
+    if sub_args and sub_args[0] == "cloud":
+        target, token, direct = _parse_cloud_flags(sub_args[1:])
+        if not target:
+            cloud_env["BLOODY_JUPYTER_CLOUD_MODAL"] = "1"
+        else:
+            host_or_ssh, port, is_ssh = parse_target(target, BJRP_DEFAULT_PORT)
+            save_host_entry(target, token=token or "", direct=direct)
+            if is_ssh and not direct:
+                tunnel = SshTunnel(host_or_ssh, remote_port=port)
+                local_host, local_port = tunnel.start()
+                cloud_env["BLOODY_JUPYTER_REMOTE_HOST"] = local_host
+                cloud_env["BLOODY_JUPYTER_REMOTE_PORT"] = str(local_port)
+                cloud_env["BLOODY_JUPYTER_REMOTE_TARGET"] = target
+            else:
+                cloud_env["BLOODY_JUPYTER_REMOTE_HOST"] = host_or_ssh
+                cloud_env["BLOODY_JUPYTER_REMOTE_PORT"] = str(port)
+                cloud_env["BLOODY_JUPYTER_REMOTE_TARGET"] = target
+            if token:
+                cloud_env["BLOODY_JUPYTER_REMOTE_TOKEN"] = token
+        args = ["jupyter"]
+    elif is_lite:
         args = ["jupyter", *args[2:]]
+
     binary_path = locate_binary(lite=is_lite)
     os_name = platform.system()
     arch = platform.machine()
@@ -54,15 +160,20 @@ def main(argv: Optional[List[str]] = None) -> int:
             "Or install a prebuilt platform wheel from PyPI:\n"
             "  pip install --upgrade --only-binary=:all: bloody-jupyter\n"
         )
+        if tunnel is not None:
+            tunnel.stop()
         return 1
 
     _ensure_executable(binary_path)
 
     env = os.environ.copy()
+    env.update(cloud_env)
     env.setdefault("BLOODY_JUPYTER_CWD", os.getcwd())
     env.setdefault("BLOODY_JUPYTER_PYTHON", sys.executable)
+    env.setdefault("BLOODY_JUPYTER_VERSION", VERSION)
+
     # Trim Edge WebView2 Chromium overhead on Windows while keeping full HTML/JS plot support.
-    if platform.system().lower() == "windows":
+    if platform.system().lower() == "windows" and not is_lite:
         env.setdefault(
             "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
             " ".join([
@@ -114,6 +225,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             "See README.md for platform runtime requirements.\n"
         )
         return 126
+    finally:
+        if tunnel is not None:
+            tunnel.stop()
 
 
 if __name__ == "__main__":

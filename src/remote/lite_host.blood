@@ -1,0 +1,73 @@
+namespace bloody_jupyter.remote.lite_host
+
+// Headless BJRP v1 Lite Host configuration, banner, and AUTH_OK builder.
+// Serves the heavy Data Wrangler v3 engine (duckdb+polars with graceful pandas fallback)
+// while keeping the `bloody jupyter lite cloud` GPU client at ~20 MB idle RAM.
+
+pub struct LiteHostConfig {
+    pub bind_ip: str = "127.0.0.1"
+    pub port: u16 = 8942u16
+    pub token: str = ""
+    pub wrangler_engine: str = "pandas"
+    pub workspace_root: str = "."
+}
+
+pub fn build_auth_ok_json(
+    hostname: str,
+    os_name: str,
+    python_version: str,
+    wrangler_engine: str,
+    workspace_root: str,
+) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"ok\":true,\"hostname\":")
+    std.json.push_str_with(mut b, hostname, std.json.PutStrOptions {})
+    b.push_str(",\"os\":")
+    std.json.push_str_with(mut b, os_name, std.json.PutStrOptions {})
+    b.push_str(",\"python\":")
+    std.json.push_str_with(mut b, python_version, std.json.PutStrOptions {})
+    b.push_str(",\"wrangler_engine\":")
+    std.json.push_str_with(mut b, wrangler_engine, std.json.PutStrOptions {})
+    b.push_str(",\"workspace\":")
+    std.json.push_str_with(mut b, workspace_root, std.json.PutStrOptions {})
+    b.push_str("}")
+    std.bytes.Bytes.into_str(move b) ?? "{\"ok\":true}"
+}
+
+pub fn build_auth_err_json(reason: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"ok\":false,\"error\":")
+    std.json.push_str_with(mut b, reason, std.json.PutStrOptions {})
+    b.push_str("}")
+    std.bytes.Bytes.into_str(move b) ?? "{\"ok\":false,\"error\":\"Unauthorized\"}"
+}
+
+pub fn startup_banner(cfg: LiteHostConfig) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("Bloody Jupyter v0.3.3 — Headless Lite Host\n")
+    b.push_str("Listening on:    ${cfg.bind_ip}:${cfg.port}\n")
+    b.push_str("Wrangler Engine: ${cfg.wrangler_engine}\n")
+    b.push_str("Workspace:       ${cfg.workspace_root}\n")
+    b.push_str("Session Token:   ${cfg.token}\n\n")
+    b.push_str("Connect via SSH tunnel (recommended):\n")
+    b.push_str("  bloody jupyter lite cloud user@<vm-host> --token ${cfg.token}\n\n")
+    b.push_str("Connect directly:\n")
+    b.push_str("  bloody jupyter lite cloud ${cfg.bind_ip}:${cfg.port} --token ${cfg.token} --direct\n")
+    std.bytes.Bytes.into_str(move b) ?? ""
+}
+
+test "lite_host auth json includes wrangler_engine" {
+    let ok_json = build_auth_ok_json("gpu-vm-01", "Linux", "3.12.2", "duckdb+polars", "/workspace")
+    assert ok_json.contains("\"wrangler_engine\":\"duckdb+polars\"")
+    assert ok_json.contains("\"hostname\":\"gpu-vm-01\"")
+
+    let banner = startup_banner(LiteHostConfig {
+        bind_ip: "127.0.0.1",
+        port: 8942u16,
+        token: "bj_0123456789abcdef0123456789abcdef",
+        wrangler_engine: "duckdb+polars",
+        workspace_root: "/workspace",
+    })
+    assert banner.contains("bloody jupyter lite cloud user@<vm-host> --token bj_0123456789abcdef0123456789abcdef")
+    assert banner.contains("duckdb+polars")
+}

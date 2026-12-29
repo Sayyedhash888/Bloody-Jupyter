@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bloody-jupyter"
-version = "0.3.1"
+version = "0.3.3"
 description = "Ultra-lightweight native desktop Jupyter client written in Blood with Data Wrangler, Variable Inspector, and zero HTTP server."
 readme = "README.md"
 license = { text = "MIT" }
@@ -33,6 +33,13 @@ classifiers = [
 dependencies = [
     "ipykernel>=6.20",
     "pandas>=2.0",
+]
+
+[project.optional-dependencies]
+lite-host = [
+    "polars>=1.0",
+    "duckdb>=1.0",
+    "pyarrow>=15.0",
 ]
 
 [project.scripts]

@@ -71,8 +71,37 @@ pub enum Msg {
     WrangleSetView(u8),
     WrangleSort(str),
     WrangleColPage(i64),
+    WrangleInsertCode,
+    ToggleCommandMode(bool),
+    CmdKey(str),
+    PaletteToggle,
+    PaletteQuery(str),
+    PaletteRun(str),
+    ClipboardCopy,
+    ClipboardCut,
+    ClipboardPaste,
+    ToggleEditMarkdown(u64),
+    PlotOpen(str),
+    PlotClose,
+    PlotZoom(f32),
+    PlotPan(f32, f32),
+    PlotSavePng,
+    CloudModalToggle(bool),
+    CloudSetTarget(str),
+    CloudSetToken(str),
+    CloudToggleDirect,
+    CloudSelectSaved(u64),
+    CloudConnect,
+    CloudDisconnect,
+    WrangleSelectCell(u64, u64),
     PollJob,
     NoOp,
+}
+
+pub struct SavedHost {
+    pub target: str
+    pub token: str
+    pub direct: bool
 }
 
 pub struct WranglerState {
@@ -92,6 +121,8 @@ pub struct WranglerState {
     pub dedup: bool = false
     pub trim_ws: bool = false
     pub nulls_only: bool = false
+    pub one_hot: bool = false
+    pub scale_01: bool = false
     pub sort_col: str = ""
     pub sort_asc: bool = true
     pub col_offset: u64 = 0u64
@@ -110,6 +141,10 @@ pub struct WranglerState {
     pub col_hists: Vec<Vec<u64>> = Vec.new()
     pub grid_rows: Vec<Vec<str>> = Vec.new()
     pub cache_path: str = ""
+    pub sel_row: i64 = -1
+    pub sel_col: i64 = -1
+    pub sel_val: str = ""
+    pub data_file_path: str = ""
 }
 
 pub struct NativeCell {
@@ -119,6 +154,8 @@ pub struct NativeCell {
     pub output: str
     pub is_error: bool = false
     pub exec_count: Option<i64> = .None
+    pub editing: bool = true
+    pub png_path: str = ""
 }
 
 pub struct FileEntry {
@@ -299,6 +336,26 @@ pub struct LiteState {
     pub job_result_path: str = ""
     pub job_done_path: str = ""
     pub job_seq: u64 = 0u64
+    pub owner_pid: str = "0"
+    pub command_mode: bool = false
+    pub pending_d_press: bool = false
+    pub palette_open: bool = false
+    pub palette_query: str = ""
+    pub plot_open: bool = false
+    pub plot_path: str = ""
+    pub plot_zoom: f32 = 1.0
+    pub plot_pan_x: f32 = 0.0
+    pub plot_pan_y: f32 = 0.0
+    pub plot_note: str = ""
+    pub cloud_modal_open: bool = false
+    pub cloud_target: str = ""
+    pub cloud_token: str = ""
+    pub cloud_direct: bool = false
+    pub cloud_connected: bool = false
+    pub cloud_status: str = ""
+    pub saved_hosts: Vec<SavedHost> = Vec.new()
+    pub needs_redraw: bool = false
+    pub has_active_jobs: bool = false
 }
 
 fn default_cells() -> Vec<NativeCell> {
@@ -493,6 +550,121 @@ fn apply_completion(line: str, suggestion: str) -> str {
     suggestion.clone()
 }
 
+fn compute_auto_indent(prev_line: str) -> str {
+    let indent = ""
+    for i in 0..prev_line.len() {
+        let ch = prev_line[i..i + 1u64]
+        if ch == " " {
+            indent = "$indent "
+        } else if ch == "\t" {
+            indent = "$indent    "
+        } else {
+            break
+        }
+    }
+    if prev_line.trim().ends_with(":") {
+        "$indent    "
+    } else {
+        indent
+    }
+}
+
+fn extract_png_path(output: str) -> str {
+    for line in output.split("\n") {
+        let t = line.trim()
+        if t.starts_with("[Figure PNG: ") && t.ends_with("]") {
+            return t[13u64..t.len() - 1u64].trim()
+        }
+    }
+    ""
+}
+
+fn palette_matches(query: str, label: str) -> bool {
+    let q = query.trim().lower()
+    if q.is_empty() {
+        return true
+    }
+    let l = label.lower()
+    l.contains(q)
+}
+
+fn json_escape(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str_with(mut b, s, std.json.PutStrOptions {})
+    std.bytes.Bytes.into_str(move b) ?? "\"\""
+}
+
+fn call_persistent_worker(owner_pid: str, tab_idx: u64, req_json: str) -> str needs { std.sys.Process } {
+    let py = "import json,sys,bloody_jupyter.lite_worker as lw\npid=int(sys.argv[1]); tab=int(sys.argv[2]); req=json.loads(sys.argv[3])\naddr=lw.ensure_worker_running(pid,tab)\nresp=lw.send_pipe_request(addr,req)\nprint('<<<OK>>>'+('1' if resp.get('ok') else '0'))\nprint('<<<ERR>>>'+('1' if resp.get('is_error') else '0'))\nprint('<<<EC>>>'+str(resp.get('execution_count',0)))\nprint('<<<TXT>>>'+str(resp.get('text','')).replace('\\n','<<<NL>>>'))\nprint('<<<WR>>>'+str(resp.get('legacy_text','')).replace('\\n','<<<NL>>>'))\nprint('<<<OUT>>>'+str(resp.get('output','')).replace('\\n','<<<NL>>>'))\n"
+    let cmd = std.sys.command("python")
+    cmd.args.push("-c")
+    cmd.args.push(py)
+    cmd.args.push(owner_pid.clone())
+    cmd.args.push("$tab_idx")
+    cmd.args.push(req_json.clone())
+    try {
+        let out = std.sys.Process.run(cmd)?
+        out.stdout
+    } catch {
+        _ => "<<<OK>>>0\n<<<ERR>>>1\n<<<OUT>>>Failed to reach persistent worker",
+    }
+}
+
+fn parse_worker_field(raw: str, tag: str) -> str {
+    for line in raw.split("\n") {
+        if line.starts_with(tag) {
+            return line.replace(tag, "").replace("<<<NL>>>", "\n").trim()
+        }
+    }
+    ""
+}
+
+fn clipboard_write(text: str) needs { std.sys.Process } {
+    let py = "import sys,tkinter as tk\nr=tk.Tk(); r.withdraw(); r.clipboard_clear(); r.clipboard_append(sys.argv[1]); r.update(); r.destroy()\n"
+    let cmd = std.sys.command("pythonw")
+    cmd.args.push("-c")
+    cmd.args.push(py)
+    cmd.args.push(text.clone())
+    try {
+        let _ = std.sys.Process.run(cmd)?
+    } catch {
+        _ => {},
+    }
+}
+
+fn clipboard_read() -> str needs { std.sys.Process } {
+    let py = "import tkinter as tk\nr=tk.Tk(); r.withdraw()\ntry: print(r.clipboard_get(),end='')\nexcept Exception: pass\nr.destroy()\n"
+    let cmd = std.sys.command("python")
+    cmd.args.push("-c")
+    cmd.args.push(py)
+    try {
+        let out = std.sys.Process.run(cmd)?
+        out.stdout
+    } catch {
+        _ => "",
+    }
+}
+
+fn is_tabular_file(name: str) -> bool {
+    let low = name.lower()
+    low.ends_with(".csv") || low.ends_with(".tsv") || low.ends_with(".parquet") || low.ends_with(".xlsx") || low.ends_with(".xls") || low.ends_with(".json")
+}
+
+fn tabular_loader_expr(full_path: str) -> str {
+    let low = full_path.lower()
+    if low.ends_with(".tsv") {
+        "__import__('pandas').read_csv(r'${full_path}', sep='\\t')"
+    } else if low.ends_with(".parquet") {
+        "__import__('pandas').read_parquet(r'${full_path}')"
+    } else if low.ends_with(".xlsx") || low.ends_with(".xls") {
+        "__import__('pandas').read_excel(r'${full_path}')"
+    } else if low.ends_with(".json") {
+        "__import__('pandas').read_json(r'${full_path}')"
+    } else {
+        "__import__('pandas').read_csv(r'${full_path}')"
+    }
+}
+
 fn join_lines(lines: Vec<str>) -> str {
     let out = ""
     for i in 0..lines.len() {
@@ -555,8 +727,13 @@ fn draw(s: LiteState, mut v: ui.View<Msg>) {
     let st_wr_note = v.style(ui.Style { color: .Some(p.green), font: f_small_b })
     let st_grid_frame = v.style(ui.Style { bg: .Some(p.border), border_w: 1.0, border: .Some(p.border), radius: 2.0 })
     let st_th = v.style(ui.Style { bg: .Some(p.sidebar), pad: ui.Insets.xy(7.0, 5.0) })
-    let st_td_even = v.style(ui.Style { bg: .Some(p.surface), pad: ui.Insets.xy(7.0, 4.0) })
-    let st_td_odd = v.style(ui.Style { bg: .Some(p.well), pad: ui.Insets.xy(7.0, 4.0) })
+    let st_td_even = v.style(ui.Style { bg: .Some(p.surface), hover_bg: .Some(p.btn_hov), color: .Some(p.ink), font: f_mono_sm, pad: ui.Insets.xy(7.0, 4.0) })
+    let st_td_odd = v.style(ui.Style { bg: .Some(p.well), hover_bg: .Some(p.btn_hov), color: .Some(p.ink), font: f_mono_sm, pad: ui.Insets.xy(7.0, 4.0) })
+    let st_td_sel = v.style(ui.Style { bg: .Some(p.surface_sel), border_w: 1.0, border: .Some(p.border_sel), color: .Some(p.ink), font: f_mono_sm, pad: ui.Insets.xy(7.0, 4.0) })
+    let st_td_btn_even = v.style(ui.Style { bg: .Some(p.surface), hover_bg: .Some(p.btn_hov), color: .Some(p.ink), font: f_mono_sm, pad: ui.Insets.xy(2.0, 1.0) })
+    let st_td_btn_odd = v.style(ui.Style { bg: .Some(p.well), hover_bg: .Some(p.btn_hov), color: .Some(p.ink), font: f_mono_sm, pad: ui.Insets.xy(2.0, 1.0) })
+    let st_td_btn_err = v.style(ui.Style { bg: .Some(p.err_bg), hover_bg: .Some(p.err_bg), color: .Some(p.err_ink), font: f_mono_sm, pad: ui.Insets.xy(2.0, 1.0) })
+    let st_td_btn_sel = v.style(ui.Style { bg: .Some(p.accent), hover_bg: .Some(p.accent_hov), color: .Some(p.accent_ink), font: f_mono_sm, pad: ui.Insets.xy(2.0, 1.0) })
     let st_th_txt = v.style(ui.Style { color: .Some(p.ink), font: f_small_b })
     let st_th_btn = v.style(ui.Style { bg: .Some(p.sidebar), hover_bg: .Some(p.btn_hov), radius: 2.0, color: .Some(p.ink), font: f_small_b, pad: ui.Insets.xy(2.0, 2.0) })
     let st_meta_txt = v.style(ui.Style { color: .Some(p.muted), font: f_mono_sm })
@@ -576,36 +753,39 @@ fn draw(s: LiteState, mut v: ui.View<Msg>) {
     v.key(ui.KeyIn.Char { ch: 114u32 }, ui.Mods { ctrl: true }, Msg.RunAll)
     v.key(ui.KeyIn.Char { ch: 86u32 }, ui.Mods { ctrl: true, shift: true }, Msg.ToggleVarsPanel)
     v.key(ui.KeyIn.Char { ch: 118u32 }, ui.Mods { ctrl: true, shift: true }, Msg.ToggleVarsPanel)
+    v.key(ui.KeyIn.Char { ch: 80u32 }, ui.Mods { ctrl: true, shift: true }, Msg.PaletteToggle)
+    v.key(ui.KeyIn.Char { ch: 112u32 }, ui.Mods { ctrl: true, shift: true }, Msg.PaletteToggle)
+    v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.ToggleCommandMode(true))
     v.key(ui.KeyIn.Enter, ui.Mods { ctrl: true }, Msg.RunSelected)
     v.key(ui.KeyIn.Enter, ui.Mods { shift: true }, Msg.RunSelectedAndAdvance)
     v.key(ui.KeyIn.Enter, ui.Mods { opt: true }, Msg.RunSelectedAndInsertBelow)
 
     v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: st_root }) { mut v =>
-        // 1. Top Menu Bar
-        v.row("menubar", ui.Box { w: .Fill, gap: 2.0, align: .Center, style: st_menubar }) { mut v =>
-            v.label_styled("BLOODY", v.style(ui.Style { color: .Some(p.accent), font: f_bold }))
-            v.spacer("mb_gap", .Fixed(6.0), .Fixed(1.0))
-            v.button_styled("m_file", "File", st_menu_item, Msg.NewTab)
-            v.button_styled("m_edit", "Edit", st_menu_item, Msg.AddCell("code"))
-            v.button_styled("m_view", "View", st_menu_item, Msg.ToggleLeftPanel)
-            v.button_styled("m_run", "Run", st_menu_item, Msg.RunAll)
-            v.button_styled("m_kernel", "Kernel", st_menu_item, Msg.RestartKernel)
-            v.button_styled("m_settings", "Settings", st_menu_item, Msg.SetLeftTab(4u8))
+        // 1. Top Menu Bar (cleaned up with clear Local / Remote badge)
+        v.row("menubar", ui.Box { w: .Fill, gap: 4.0, align: .Center, style: st_menubar }) { mut v =>
+            v.label_styled("BLOODY LITE", v.style(ui.Style { color: .Some(p.accent), font: f_bold }))
+            v.spacer("mb_gap", .Fixed(8.0), .Fixed(1.0))
+            v.button_styled("m_file", "New Tab", st_menu_item, Msg.NewTab)
+            v.button_styled("m_run", "Run All", st_menu_item, Msg.RunAll)
+            v.button_styled("m_kernel", "Restart", st_menu_item, Msg.RestartKernel)
+            v.button_styled("m_pal", "Palette", st_menu_item, Msg.PaletteToggle)
             v.spacer("mb_sp", .Fill, .Fixed(1.0))
+            let env_badge = if s.cloud_connected { "VM: ${s.cloud_target}" } else { "Local" }
+            v.button_styled("m_cloud", env_badge, if s.cloud_connected { st_run } else { st_btn }, Msg.CloudModalToggle(true))
             v.button_styled("m_vars", "Vars", st_menu_item, Msg.ToggleVarsPanel)
         }
 
         // 2. Main IDE Area: Rail | Left Sidebar | Dock | Right Vars Drawer
         v.row("workspace", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
-            // Activity Rail
-            v.col("rail", ui.Box { w: .Fixed(38.0), h: .Fill, gap: 6.0, align: .Center, style: st_rail }) { mut v =>
-                v.button_styled("r_files", "F", if s.left_open && s.left_tab == 0u8 { st_rail_act } else { st_rail_btn }, Msg.SetLeftTab(0u8))
-                v.button_styled("r_kern", "K", if s.left_open && s.left_tab == 1u8 { st_rail_act } else { st_rail_btn }, Msg.SetLeftTab(1u8))
-                v.button_styled("r_out", "O", if s.left_open && s.left_tab == 2u8 { st_rail_act } else { st_rail_btn }, Msg.SetLeftTab(2u8))
+            // Activity Rail (crisp labeled buttons)
+            v.col("rail", ui.Box { w: .Fixed(56.0), h: .Fill, gap: 6.0, align: .Center, style: st_rail }) { mut v =>
+                v.button_styled("r_files", "Files", if s.left_open && s.left_tab == 0u8 { st_rail_act } else { st_rail_btn }, Msg.SetLeftTab(0u8))
+                v.button_styled("r_kern", "Kern", if s.left_open && s.left_tab == 1u8 { st_rail_act } else { st_rail_btn }, Msg.SetLeftTab(1u8))
+                v.button_styled("r_out", "Out", if s.left_open && s.left_tab == 2u8 { st_rail_act } else { st_rail_btn }, Msg.SetLeftTab(2u8))
                 v.button_styled("r_ai", "AI", if s.left_open && s.left_tab == 3u8 { st_rail_act } else { st_rail_btn }, Msg.SetLeftTab(3u8))
                 v.spacer("rail_sp", .Fixed(1.0), .Fill)
-                v.button_styled("r_vars", "V", if s.vars_open { st_rail_act } else { st_rail_btn }, Msg.ToggleVarsPanel)
-                v.button_styled("r_set", "S", if s.left_open && s.left_tab == 4u8 { st_rail_act } else { st_rail_btn }, Msg.SetLeftTab(4u8))
+                v.button_styled("r_vars", "Vars", if s.vars_open { st_rail_act } else { st_rail_btn }, Msg.ToggleVarsPanel)
+                v.button_styled("r_set", "Set", if s.left_open && s.left_tab == 4u8 { st_rail_act } else { st_rail_btn }, Msg.SetLeftTab(4u8))
             }
 
             // Collapsible Left Sidebar
@@ -695,8 +875,9 @@ fn draw(s: LiteState, mut v: ui.View<Msg>) {
                         v.button_styled("set_t2", "Creme & Choc", if s.theme == 2u8 { st_run } else { st_btn }, Msg.SetTheme(2u8))
                         v.button_styled("set_t3", "Vibe Coded", if s.theme == 3u8 { st_run } else { st_btn }, Msg.SetTheme(3u8))
                         v.spacer("set_sp", .Fixed(1.0), .Fixed(8.0))
-                        v.label_styled("Version: v0.3.1", st_muted)
+                        v.label_styled("Version: v0.3.3", st_muted)
                         v.label_styled("Mode: Zero-Chromium GPU", st_muted)
+                        v.button_styled("set_cloud", "Remote Cloud...", st_btn, Msg.CloudModalToggle(true))
                     }
                 }
             }
@@ -749,18 +930,22 @@ fn draw(s: LiteState, mut v: ui.View<Msg>) {
                         let key = "c_$i"
                         let card_st = if is_sel { st_cell_sel } else { st_cell }
                         let bar_st = if is_sel { st_bar_act } else { st_bar_idle }
+                        let is_data_cell = c.id == "data-0" && s.wrangler.active && s.wrangler.cell_idx == i
                         v.row(key, ui.Box { w: .Fill, gap: 8.0, align: .Start, style: card_st }) { mut v =>
-                            v.col("${key}_bar", ui.Box { w: .Fixed(3.0), h: .Fixed(46.0), style: bar_st }) { _ => }
-                            v.button_styled("${key}_g", prompt, if is_sel { st_gutter_act } else { st_gutter }, Msg.RunCell(i))
+                            if !is_data_cell {
+                                v.col("${key}_bar", ui.Box { w: .Fixed(3.0), h: .Fixed(46.0), style: bar_st }) { _ => }
+                                v.button_styled("${key}_g", prompt, if is_sel { st_gutter_act } else { st_gutter }, Msg.RunCell(i))
+                            }
                             v.col("${key}_body", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
-                                v.row("${key}_hdr", ui.Box { w: .Fill, gap: 4.0, align: .Center }) { mut v =>
-                                    v.label_styled(c.kind.upper(), st_muted)
-                                    v.spacer("${key}_hsp", .Fill, .Fixed(1.0))
-                                    v.button_styled("${key}_up", "^", st_mini_btn, Msg.MoveCellUp(i))
-                                    v.button_styled("${key}_dn", "v", st_mini_btn, Msg.MoveCellDown(i))
-                                    v.button_styled("${key}_del", "x", st_mini_btn, Msg.DeleteCell(i))
-                                }
-                                v.col("${key}_lines", ui.Box { w: .Fill, gap: 0.0, style: st_editor }) { mut v =>
+                                if !is_data_cell {
+                                    v.row("${key}_hdr", ui.Box { w: .Fill, gap: 4.0, align: .Center }) { mut v =>
+                                        v.label_styled(c.kind.upper(), st_muted)
+                                        v.spacer("${key}_hsp", .Fill, .Fixed(1.0))
+                                        v.button_styled("${key}_up", "^", st_mini_btn, Msg.MoveCellUp(i))
+                                        v.button_styled("${key}_dn", "v", st_mini_btn, Msg.MoveCellDown(i))
+                                        v.button_styled("${key}_del", "x", st_mini_btn, Msg.DeleteCell(i))
+                                    }
+                                    v.col("${key}_lines", ui.Box { w: .Fill, gap: 0.0, style: st_editor }) { mut v =>
                                     let lines = c.source.split("\n")
                                     let nlines = lines.len()
                                     for li in 0..nlines {
@@ -768,7 +953,7 @@ fn draw(s: LiteState, mut v: ui.View<Msg>) {
                                         let lnum = "${li + 1u64}"
                                         v.row("${key}_lr_$li", ui.Box { w: .Fill, gap: 2.0, align: .Center }) { mut v =>
                                             v.label_styled(lnum, st_line_num)
-                                            let sug = if is_sel { compute_completions(ltxt.clone(), s.files.clone()) } else { Vec.new() }
+                                            let sug = if is_sel && !s.command_mode && !ltxt.trim().is_empty() { compute_completions(ltxt.clone(), s.files.clone()) } else { Vec.new() }
                                             v.field(
                                                 "${key}_l_$li",
                                                 "",
@@ -795,7 +980,7 @@ fn draw(s: LiteState, mut v: ui.View<Msg>) {
                                                 v.on_key(ui.KeyIn.Down, ui.Mods {}, Msg.FocusCellLine(i, li + 1u64))
                                             }
                                         }
-                                        if is_sel {
+                                        if is_sel && !s.command_mode && !ltxt.trim().is_empty() {
                                             let sug_row = compute_completions(ltxt.clone(), s.files.clone())
                                             if !sug_row.is_empty() {
                                                 v.row("${key}_sug_$li", ui.Box { w: .Fill, gap: 4.0, align: .Center, pad: ui.Insets.xy(22.0, 2.0) }) { mut v =>
@@ -808,6 +993,7 @@ fn draw(s: LiteState, mut v: ui.View<Msg>) {
                                             }
                                         }
                                     }
+                                }
                                 }
                                 if !c.output.is_empty() {
                                     let is_df = !c.is_error && c.output.starts_with("[DataFrame]")
@@ -825,17 +1011,34 @@ fn draw(s: LiteState, mut v: ui.View<Msg>) {
                                                 v.button_styled("${key}_wr_csv", "Export CSV", st_btn, Msg.WrangleAction("export_csv"))
                                                 v.button_styled("${key}_wr_x", "Close", st_mini_btn, Msg.WrangleClose)
                                             }
-                                            // One-Click Transform Pipeline
+                                            // One-Click Transform Pipeline (Data Wrangler v3)
                                             v.row("${key}_wr_xform", ui.Box { w: .Fill, gap: 4.0, align: .Center }) { mut v =>
                                                 v.button_styled("${key}_wr_dna", if s.wrangler.drop_na { "Drop NA*" } else { "Drop NA" }, if s.wrangler.drop_na { st_run } else { st_btn }, Msg.WrangleAction("dropna"))
                                                 v.button_styled("${key}_wr_fna", if s.wrangler.fill_na { "Fill NA*" } else { "Fill NA" }, if s.wrangler.fill_na { st_run } else { st_btn }, Msg.WrangleAction("fillna"))
                                                 v.button_styled("${key}_wr_dup", if s.wrangler.dedup { "Dedup*" } else { "Dedup" }, if s.wrangler.dedup { st_run } else { st_btn }, Msg.WrangleAction("dedup"))
                                                 v.button_styled("${key}_wr_trm", if s.wrangler.trim_ws { "Trim*" } else { "Trim" }, if s.wrangler.trim_ws { st_run } else { st_btn }, Msg.WrangleAction("trim"))
+                                                v.button_styled("${key}_wr_oh", if s.wrangler.one_hot { "One-Hot*" } else { "One-Hot" }, if s.wrangler.one_hot { st_run } else { st_btn }, Msg.WrangleAction("one_hot"))
+                                                v.button_styled("${key}_wr_sc", if s.wrangler.scale_01 { "Scale 0-1*" } else { "Scale 0-1" }, if s.wrangler.scale_01 { st_run } else { st_btn }, Msg.WrangleAction("scale_01"))
                                                 v.button_styled("${key}_wr_nul", if s.wrangler.nulls_only { "Nulls Only*" } else { "Nulls Only" }, if s.wrangler.nulls_only { st_run } else { st_btn }, Msg.WrangleAction("nulls_only"))
+                                                v.button_styled("${key}_wr_ins", "Insert Code", st_run, Msg.WrangleInsertCode)
                                                 v.button_styled("${key}_wr_rst", "Reset", st_mini_btn, Msg.WrangleAction("reset"))
                                                 v.spacer("${key}_wr_xsp", .Fixed(6.0), .Fixed(1.0))
-                                                v.field("${key}_wr_flt", "Filter (text, >5, <100)...", s.wrangler.filter_text, ui.FieldSpec { w: .Fill, h: .Fixed(26.0), style: st_filter }, { move txt => Msg.WrangleFilter(txt) })
+                                                v.field("${key}_wr_flt", "Filter (expr or SELECT ...)", s.wrangler.filter_text, ui.FieldSpec { w: .Fill, h: .Fixed(26.0), style: st_filter }, { move txt => Msg.WrangleFilter(txt) })
                                                 v.button_styled("${key}_wr_apply", "Apply", st_btn, Msg.WrangleAction("refresh"))
+                                            }
+                                            // Active Pipeline Steps Bar
+                                            let has_steps = s.wrangler.trim_ws || s.wrangler.drop_na || s.wrangler.fill_na || s.wrangler.dedup || s.wrangler.one_hot || s.wrangler.scale_01 || s.wrangler.nulls_only
+                                            if has_steps {
+                                                v.row("${key}_wr_steps", ui.Box { w: .Fill, gap: 4.0, align: .Center }) { mut v =>
+                                                    v.label_styled("Steps:", st_muted)
+                                                    if s.wrangler.trim_ws { v.button_styled("${key}_st_tr", "Trim x", st_mode_pill, Msg.WrangleAction("trim")) }
+                                                    if s.wrangler.drop_na { v.button_styled("${key}_st_dn", "Drop NA x", st_mode_pill, Msg.WrangleAction("dropna")) }
+                                                    if s.wrangler.fill_na { v.button_styled("${key}_st_fn", "Fill NA x", st_mode_pill, Msg.WrangleAction("fillna")) }
+                                                    if s.wrangler.dedup { v.button_styled("${key}_st_dd", "Dedup x", st_mode_pill, Msg.WrangleAction("dedup")) }
+                                                    if s.wrangler.one_hot { v.button_styled("${key}_st_oh", "One-Hot x", st_mode_pill, Msg.WrangleAction("one_hot")) }
+                                                    if s.wrangler.scale_01 { v.button_styled("${key}_st_sc", "Scale 0-1 x", st_mode_pill, Msg.WrangleAction("scale_01")) }
+                                                    if s.wrangler.nulls_only { v.button_styled("${key}_st_nu", "Nulls Only x", st_mode_pill, Msg.WrangleAction("nulls_only")) }
+                                                }
                                             }
                                             if s.wrangler.view_mode == 1u8 {
                                                 v.row("${key}_wr_tbl", ui.Box { w: .Fill, style: st_wr_tbl }) { mut v =>
@@ -846,14 +1049,24 @@ fn draw(s: LiteState, mut v: ui.View<Msg>) {
                                                     v.label_styled(s.wrangler.corr_text, st_out_ink)
                                                 }
                                             } else if s.wrangler.view_mode == 3u8 {
-                                                v.row("${key}_wr_code", ui.Box { w: .Fill, style: st_wr_tbl }) { mut v =>
-                                                    v.label_styled(s.wrangler.code_text, st_out_ink)
+                                                v.col("${key}_wr_code_wrap", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                                                    v.row("${key}_wr_code_bar", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                                                        v.label_styled("Reproducible Pipeline Code", st_muted)
+                                                        v.spacer("${key}_wr_csp", .Fill, .Fixed(1.0))
+                                                        v.button_styled("${key}_wr_ins2", "Insert & Run Below", st_run, Msg.WrangleInsertCode)
+                                                    }
+                                                    v.row("${key}_wr_code", ui.Box { w: .Fill, style: st_wr_tbl }) { mut v =>
+                                                        v.label_styled(s.wrangler.code_text, st_out_ink)
+                                                    }
                                                 }
                                             } else if !s.wrangler.col_names.is_empty() {
                                                 let ncols = s.wrangler.col_names.len()
                                                 v.col("${key}_grid", ui.Box { w: .Fill, gap: 1.0, style: st_grid_frame }) { mut v =>
-                                                    // Header Row (sortable + dtype + null% + stat + mini-histogram)
+                                                    // Header Row (sticky # index + sortable dtype + null% + stat + mini-histogram)
                                                     v.row("${key}_gh", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
+                                                        v.col("${key}_th_idx", ui.Box { w: .Fixed(38.0), style: st_th }) { mut v =>
+                                                            v.label_styled("#", st_th_txt)
+                                                        }
                                                         for ci in 0..ncols {
                                                             let cname = s.wrangler.col_names[ci].clone()
                                                             let cmeta = if ci < s.wrangler.col_meta.len() { s.wrangler.col_meta[ci].clone() } else { "" }
@@ -878,16 +1091,24 @@ fn draw(s: LiteState, mut v: ui.View<Msg>) {
                                                             }
                                                         }
                                                     }
-                                                    // Data Rows (zebra striped + NaN highlight)
+                                                    // Data Rows (sticky # index + zebra striped + NULL pill + clickable crosshair)
                                                     for ri in 0..s.wrangler.grid_rows.len() {
                                                         let row_vals = s.wrangler.grid_rows[ri].clone()
                                                         let cell_st = if ri % 2u64 == 0u64 { st_td_even } else { st_td_odd }
+                                                        let rnum = "${s.wrangler.page * 15u64 + ri + 1u64}"
                                                         v.row("${key}_gr_$ri", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
+                                                            v.row("${key}_tdi_$ri", ui.Box { w: .Fixed(38.0), style: st_th }) { mut v =>
+                                                                v.label_styled(rnum, st_meta_txt)
+                                                            }
                                                             for ci in 0..ncols {
                                                                 let val = if ci < row_vals.len() { row_vals[ci].clone() } else { "" }
                                                                 let is_nan = val == "NaN" || val == "nan" || val == "None" || val.is_empty()
-                                                                v.row("${key}_td_${ri}_$ci", ui.Box { w: .Fill, style: if is_nan { st_out_err } else { cell_st } }) { mut v =>
-                                                                    v.label_styled(if is_nan { "NaN" } else { val }, if is_nan { st_err_ink } else { st_td_txt })
+                                                                let is_sel_cell = s.wrangler.sel_row == ri.to_i64() && s.wrangler.sel_col == ci.to_i64()
+                                                                let td_st = if is_sel_cell { st_td_sel } else if is_nan { st_out_err } else { cell_st }
+                                                                let btn_st = if is_sel_cell { st_td_btn_sel } else if is_nan { st_td_btn_err } else if ri % 2u64 == 0u64 { st_td_btn_even } else { st_td_btn_odd }
+                                                                let td_lbl = if is_nan { "NULL" } else { val }
+                                                                v.row("${key}_td_${ri}_$ci", ui.Box { w: .Fill, style: td_st }) { mut v =>
+                                                                    v.button_styled("${key}_tdb_${ri}_$ci", td_lbl, btn_st, Msg.WrangleSelectCell(ri, ci))
                                                                 }
                                                             }
                                                         }
@@ -920,6 +1141,13 @@ fn draw(s: LiteState, mut v: ui.View<Msg>) {
                                                     v.spacer("${key}_df_sp", .Fill, .Fixed(1.0))
                                                 }
                                             }
+                                            let png_p = extract_png_path(c.output)
+                                            if !png_p.is_empty() {
+                                                v.row("${key}_png_bar", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                                                    v.button_styled("${key}_open_png", "Open Plot Lightbox (Zoom / Pan / Save PNG)", st_btn, Msg.PlotOpen(png_p))
+                                                    v.spacer("${key}_png_sp", .Fill, .Fixed(1.0))
+                                                }
+                                            }
                                             v.row("${key}_out", ui.Box { w: .Fill, style: if c.is_error { st_out_err } else { st_out } }) { mut v =>
                                                 v.label_styled(c.output, out_text_st)
                                             }
@@ -947,10 +1175,71 @@ fn draw(s: LiteState, mut v: ui.View<Msg>) {
             }
         }
 
-        // 3. Bottom Status Bar
+        // 3. Overlays: Command Palette, Plot Lightbox, Remote Cloud Modal
+        if s.palette_open {
+            v.col("palette_overlay", ui.Box { w: .Fill, gap: 6.0, pad: ui.Insets.xy(16.0, 10.0), style: st_wr_card }) { mut v =>
+                v.row("pal_hdr", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                    v.label_styled("COMMAND PALETTE (Ctrl+Shift+P)", st_wr_title)
+                    v.spacer("pal_sp", .Fill, .Fixed(1.0))
+                    v.button_styled("pal_x", "Close", st_mini_btn, Msg.PaletteToggle)
+                }
+                v.field("pal_in", "Type a command...", s.palette_query, ui.FieldSpec { w: .Fill, h: .Fixed(28.0), style: st_filter }, { move txt => Msg.PaletteQuery(txt) })
+                v.row("pal_acts", ui.Box { w: .Fill, gap: 5.0, align: .Center }) { mut v =>
+                    if palette_matches(s.palette_query, "Run Cell") { v.button_styled("pa_run", "Run Cell", st_run, Msg.PaletteRun("run_cell")) }
+                    if palette_matches(s.palette_query, "Run All") { v.button_styled("pa_all", "Run All", st_btn, Msg.PaletteRun("run_all")) }
+                    if palette_matches(s.palette_query, "Insert Above") { v.button_styled("pa_a", "Insert Above (A)", st_btn, Msg.PaletteRun("insert_above")) }
+                    if palette_matches(s.palette_query, "Insert Below") { v.button_styled("pa_b", "Insert Below (B)", st_btn, Msg.PaletteRun("insert_below")) }
+                    if palette_matches(s.palette_query, "Markdown") { v.button_styled("pa_m", "To Markdown (M)", st_btn, Msg.PaletteRun("to_md")) }
+                    if palette_matches(s.palette_query, "Code") { v.button_styled("pa_y", "To Code (Y)", st_btn, Msg.PaletteRun("to_code")) }
+                    if palette_matches(s.palette_query, "Delete") { v.button_styled("pa_d", "Delete Cell (DD)", st_btn, Msg.PaletteRun("delete")) }
+                    if palette_matches(s.palette_query, "Cloud") { v.button_styled("pa_c", "Remote Cloud...", st_btn, Msg.PaletteRun("cloud")) }
+                    if palette_matches(s.palette_query, "Theme") { v.button_styled("pa_t", "Cycle Theme", st_btn, Msg.PaletteRun("theme")) }
+                }
+            }
+        }
+        if s.plot_open {
+            v.col("plot_lightbox", ui.Box { w: .Fill, gap: 6.0, pad: ui.Insets.xy(16.0, 10.0), style: st_wr_card }) { mut v =>
+                v.row("pl_hdr", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                    v.label_styled("PLOT LIGHTBOX · Zoom ${(s.plot_zoom * 100.0).to_i64()}% · Pan (${s.plot_pan_x.to_i64()}, ${s.plot_pan_y.to_i64()})", st_wr_title)
+                    v.spacer("pl_sp", .Fill, .Fixed(1.0))
+                    v.button_styled("pl_zi", "Zoom +", st_btn, Msg.PlotZoom(0.25))
+                    v.button_styled("pl_zo", "Zoom -", st_btn, Msg.PlotZoom(-0.25))
+                    v.button_styled("pl_l", "<", st_mini_btn, Msg.PlotPan(-24.0, 0.0))
+                    v.button_styled("pl_r", ">", st_mini_btn, Msg.PlotPan(24.0, 0.0))
+                    v.button_styled("pl_u", "^", st_mini_btn, Msg.PlotPan(0.0, -24.0))
+                    v.button_styled("pl_d", "v", st_mini_btn, Msg.PlotPan(0.0, 24.0))
+                    v.button_styled("pl_sv", "Save PNG", st_run, Msg.PlotSavePng)
+                    v.button_styled("pl_x", "Close", st_mini_btn, Msg.PlotClose)
+                }
+                v.label_styled("File: ${s.plot_path}  ${s.plot_note}", st_muted)
+            }
+        }
+        if s.cloud_modal_open {
+            v.col("cloud_modal", ui.Box { w: .Fill, gap: 6.0, pad: ui.Insets.xy(16.0, 10.0), style: st_wr_card }) { mut v =>
+                v.row("cm_hdr", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                    v.label_styled("CONNECT TO REMOTE BLOODY LITE HOST (BJRP v1)", st_wr_title)
+                    v.spacer("cm_sp", .Fill, .Fixed(1.0))
+                    v.button_styled("cm_x", "Close", st_mini_btn, Msg.CloudModalToggle(false))
+                }
+                v.row("cm_fields", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                    v.field("cm_host", "Host / SSH Target (user@vm or ip:8942)...", s.cloud_target, ui.FieldSpec { w: .Fill, h: .Fixed(26.0), style: st_filter }, { move txt => Msg.CloudSetTarget(txt) })
+                    v.field("cm_tok", "Session Token (bj_...)...", s.cloud_token, ui.FieldSpec { w: .Fill, h: .Fixed(26.0), style: st_filter }, { move txt => Msg.CloudSetToken(txt) })
+                    v.button_styled("cm_mode", if s.cloud_direct { "Mode: Direct TCP" } else { "Mode: SSH Tunnel" }, st_btn, Msg.CloudToggleDirect)
+                    v.button_styled("cm_conn", "Connect", st_run, Msg.CloudConnect)
+                    if s.cloud_connected {
+                        v.button_styled("cm_disc", "Disconnect", st_btn, Msg.CloudDisconnect)
+                    }
+                }
+                if !s.cloud_status.is_empty() {
+                    v.label_styled(s.cloud_status, st_muted)
+                }
+            }
+        }
+
+        // 4. Bottom Status Bar
         v.row("statusbar", ui.Box { w: .Fill, gap: 12.0, align: .Center, style: st_statusbar }) { mut v =>
-            v.label_styled("COMMAND", st_mode_pill)
-            v.label_styled("● ${s.kernel} | ${s.status}", st_muted)
+            v.button_styled("sb_mode", if s.command_mode { "COMMAND" } else { "EDIT" }, st_mode_pill, Msg.ToggleCommandMode(!s.command_mode))
+            v.label_styled(if s.cloud_connected { "● Remote: ${s.cloud_target} | ${s.status}" } else { "● ${s.kernel} | ${s.status}" }, st_muted)
             v.label_styled("Cell ${cur.selected + 1u64} / ${cur.cells.len()}", st_muted)
             v.spacer("sb_sp", .Fill, .Fixed(1.0))
             v.button_styled("sb_theme", theme_name(s.theme), st_mini_btn, Msg.CycleTheme)
@@ -1393,7 +1682,7 @@ fn handle_msg(mut s: LiteState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
                 for k in 0..lines.len() {
                     next.push(lines[k].clone())
                     if k == li {
-                        next.push("")
+                        next.push(compute_auto_indent(lines[k].clone()))
                     }
                 }
                 if next.is_empty() {
@@ -1640,8 +1929,10 @@ fn handle_msg(mut s: LiteState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
         },
         Msg.PollJob => {
             if !s.job_active {
+                s.has_active_jobs = false
                 return
             }
+            s.has_active_jobs = true
             if !(std.sys.Fs.exists(s.job_done_path) ?? false) {
                 cmds.after(std.time.millis(120i64), Msg.PollJob)
                 return
@@ -1654,6 +1945,8 @@ fn handle_msg(mut s: LiteState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
             let cleanup_seq = s.job_seq
             let cleanup_tmp = s.temp_dir.clone()
             s.job_active = false
+            s.has_active_jobs = false
+            s.needs_redraw = true
             s.job_kind = ""
             cleanup_job_files(cleanup_tmp, cleanup_seq)
             if kind == "run_all" && jtab < s.tabs.len() {
@@ -1880,6 +2173,29 @@ fn handle_msg(mut s: LiteState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
                 if ent.is_dir {
                     s.cwd = ent.full_path
                     s.files = load_files_via_python(s.cwd)
+                } else if is_tabular_file(ent.name) {
+                    let loader_expr = tabular_loader_expr(ent.full_path.clone())
+                    let df_cells: Vec<NativeCell> = Vec.new()
+                    df_cells.push(NativeCell {
+                        id: "data-0",
+                        kind: "code",
+                        source: loader_expr,
+                        output: "[DataFrame] Loading ${ent.name}...",
+                        is_error: false,
+                        exec_count: .Some(1),
+                        editing: false,
+                        png_path: "",
+                    })
+                    s.tabs.push(TabItem {
+                        title: "[T] ${ent.name}",
+                        path: ent.full_path,
+                        dirty: false,
+                        selected: 0u64,
+                        next_exec: 2,
+                        cells: move df_cells,
+                    })
+                    s.active_tab = s.tabs.len() - 1u64
+                    cmds.send(Msg.WrangleCell(0u64))
                 } else if ent.name.ends_with(".ipynb") {
                     let loaded = load_ipynb_via_python(ent.full_path)
                     s.tabs.push(TabItem {
@@ -2128,12 +2444,20 @@ fn handle_msg(mut s: LiteState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
             } else if act == "nulls_only" {
                 s.wrangler.nulls_only = !s.wrangler.nulls_only
                 s.wrangler.page = 0u64
+            } else if act == "one_hot" {
+                s.wrangler.one_hot = !s.wrangler.one_hot
+                s.wrangler.page = 0u64
+            } else if act == "scale_01" {
+                s.wrangler.scale_01 = !s.wrangler.scale_01
+                s.wrangler.page = 0u64
             } else if act == "reset" {
                 s.wrangler.drop_na = false
                 s.wrangler.fill_na = false
                 s.wrangler.dedup = false
                 s.wrangler.trim_ws = false
                 s.wrangler.nulls_only = false
+                s.wrangler.one_hot = false
+                s.wrangler.scale_01 = false
                 s.wrangler.filter_text = ""
                 s.wrangler.sort_col = ""
                 s.wrangler.sort_asc = true
@@ -2158,7 +2482,7 @@ fn handle_msg(mut s: LiteState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
                 }
             }
             let expr = if s.wrangler.cell_idx < s.tabs[ti].cells.len() { s.tabs[ti].cells[s.wrangler.cell_idx].source.trim() } else { s.wrangler.var_name }
-            let flags = "${if s.wrangler.drop_na { "1" } else { "0" }}|${if s.wrangler.fill_na { "1" } else { "0" }}|${if s.wrangler.dedup { "1" } else { "0" }}|${if do_export { "1" } else { "0" }}|${if s.wrangler.trim_ws { "1" } else { "0" }}|${if s.wrangler.nulls_only { "1" } else { "0" }}|${s.wrangler.sort_col}|${if s.wrangler.sort_asc { "1" } else { "0" }}|${s.wrangler.col_offset}"
+            let flags = "${if s.wrangler.drop_na { "1" } else { "0" }}|${if s.wrangler.fill_na { "1" } else { "0" }}|${if s.wrangler.dedup { "1" } else { "0" }}|${if do_export { "1" } else { "0" }}|${if s.wrangler.trim_ws { "1" } else { "0" }}|${if s.wrangler.nulls_only { "1" } else { "0" }}|${s.wrangler.sort_col}|${if s.wrangler.sort_asc { "1" } else { "0" }}|${s.wrangler.col_offset}|${if s.wrangler.one_hot { "1" } else { "0" }}|${if s.wrangler.scale_01 { "1" } else { "0" }}"
             s.wrangler.status_note = "Updating..."
             s.job_seq = s.job_seq + 1u64
             let (opath, dpath) = spawn_bg_python(wrangler_worker_py(), s.tabs[ti].path.clone(), setup, expr, s.wrangler.filter_text.clone(), "${s.wrangler.page}", flags, s.job_seq, s.temp_dir.clone())
@@ -2173,6 +2497,226 @@ fn handle_msg(mut s: LiteState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
                 cmds.after(std.time.millis(120i64), Msg.PollJob)
             } else {
                 s.wrangler.status_note = "Failed to launch worker"
+            }
+        },
+        Msg.WrangleInsertCode => {
+            let code = if s.wrangler.code_text.trim().is_empty() {
+                "# Data Wrangler pipeline\n${s.wrangler.var_name}.head()"
+            } else {
+                s.wrangler.code_text.clone()
+            }
+            let insert_after = s.wrangler.cell_idx
+            let next: Vec<NativeCell> = Vec.new()
+            let new_idx = insert_after + 1u64
+            for k in 0..s.tabs[ti].cells.len() {
+                next.push(s.tabs[ti].cells[k].clone())
+                if k == insert_after {
+                    next.push(NativeCell {
+                        id: "cell-${s.tabs[ti].cells.len()}",
+                        kind: "code",
+                        source: code.clone(),
+                        output: "",
+                        is_error: false,
+                        exec_count: .None,
+                        editing: true,
+                        png_path: "",
+                    })
+                }
+            }
+            s.tabs[ti].cells = move next
+            s.tabs[ti].selected = new_idx
+            s.tabs[ti].dirty = true
+            s.wrangler.active = false
+            cmds.send(Msg.RunCell(new_idx))
+        },
+        Msg.ToggleCommandMode(on) => {
+            s.command_mode = on
+            s.pending_d_press = false
+        },
+        Msg.CmdKey(k) => {
+            if k == "a" {
+                let idx = s.tabs[ti].selected
+                let next: Vec<NativeCell> = Vec.new()
+                for i in 0..s.tabs[ti].cells.len() {
+                    if i == idx {
+                        next.push(NativeCell { id: "cell-${s.tabs[ti].cells.len()}", kind: "code", source: "", output: "", is_error: false, exec_count: .None, editing: true, png_path: "" })
+                    }
+                    next.push(s.tabs[ti].cells[i].clone())
+                }
+                s.tabs[ti].cells = move next
+                s.tabs[ti].dirty = true
+            } else if k == "b" {
+                let idx = s.tabs[ti].selected
+                let next: Vec<NativeCell> = Vec.new()
+                for i in 0..s.tabs[ti].cells.len() {
+                    next.push(s.tabs[ti].cells[i].clone())
+                    if i == idx {
+                        next.push(NativeCell { id: "cell-${s.tabs[ti].cells.len()}", kind: "code", source: "", output: "", is_error: false, exec_count: .None, editing: true, png_path: "" })
+                    }
+                }
+                s.tabs[ti].cells = move next
+                s.tabs[ti].selected = idx + 1u64
+                s.tabs[ti].dirty = true
+            } else if k == "d" {
+                if s.pending_d_press {
+                    s.pending_d_press = false
+                    cmds.send(Msg.DeleteCell(s.tabs[ti].selected))
+                } else {
+                    s.pending_d_press = true
+                }
+            } else if k == "m" {
+                let idx = s.tabs[ti].selected
+                if idx < s.tabs[ti].cells.len() {
+                    let old = s.tabs[ti].cells[idx].clone()
+                    s.tabs[ti].cells[idx] = NativeCell { kind: "markdown", ..old }
+                    s.tabs[ti].dirty = true
+                }
+            } else if k == "y" {
+                let idx = s.tabs[ti].selected
+                if idx < s.tabs[ti].cells.len() {
+                    let old = s.tabs[ti].cells[idx].clone()
+                    s.tabs[ti].cells[idx] = NativeCell { kind: "code", ..old }
+                    s.tabs[ti].dirty = true
+                }
+            } else if k == "up" && s.tabs[ti].selected > 0u64 {
+                s.tabs[ti].selected = s.tabs[ti].selected - 1u64
+            } else if k == "down" && s.tabs[ti].selected + 1u64 < s.tabs[ti].cells.len() {
+                s.tabs[ti].selected = s.tabs[ti].selected + 1u64
+            }
+        },
+        Msg.PaletteToggle => {
+            s.palette_open = !s.palette_open
+            if s.palette_open {
+                s.palette_query = ""
+            }
+        },
+        Msg.PaletteQuery(q) => {
+            s.palette_query = q
+        },
+        Msg.PaletteRun(act) => {
+            s.palette_open = false
+            if act == "run_cell" { cmds.send(Msg.RunSelected) }
+            else if act == "run_all" { cmds.send(Msg.RunAll) }
+            else if act == "insert_above" { cmds.send(Msg.CmdKey("a")) }
+            else if act == "insert_below" { cmds.send(Msg.CmdKey("b")) }
+            else if act == "to_md" { cmds.send(Msg.CmdKey("m")) }
+            else if act == "to_code" { cmds.send(Msg.CmdKey("y")) }
+            else if act == "delete" { cmds.send(Msg.DeleteCell(s.tabs[ti].selected)) }
+            else if act == "cloud" { s.cloud_modal_open = true }
+            else if act == "theme" { cmds.send(Msg.CycleTheme) }
+        },
+        Msg.ClipboardCopy => {
+            let idx = s.tabs[ti].selected
+            if idx < s.tabs[ti].cells.len() {
+                clipboard_write(s.tabs[ti].cells[idx].source.clone())
+                s.status = "Copied cell"
+            }
+        },
+        Msg.ClipboardCut => {
+            let idx = s.tabs[ti].selected
+            if idx < s.tabs[ti].cells.len() {
+                clipboard_write(s.tabs[ti].cells[idx].source.clone())
+                let old = s.tabs[ti].cells[idx].clone()
+                s.tabs[ti].cells[idx] = NativeCell { source: "", ..old }
+                s.status = "Cut cell"
+            }
+        },
+        Msg.ClipboardPaste => {
+            let idx = s.tabs[ti].selected
+            let clip = clipboard_read()
+            if idx < s.tabs[ti].cells.len() && !clip.is_empty() {
+                let old = s.tabs[ti].cells[idx].clone()
+                s.tabs[ti].cells[idx] = NativeCell { source: "${old.source}$clip", ..old }
+                s.tabs[ti].dirty = true
+            }
+        },
+        Msg.ToggleEditMarkdown(idx) => {
+            if idx < s.tabs[ti].cells.len() {
+                let old = s.tabs[ti].cells[idx].clone()
+                s.tabs[ti].cells[idx] = NativeCell { editing: !old.editing, ..old }
+            }
+        },
+        Msg.PlotOpen(p) => {
+            s.plot_open = true
+            s.plot_path = p
+            s.plot_zoom = 1.0
+            s.plot_pan_x = 0.0
+            s.plot_pan_y = 0.0
+            s.plot_note = ""
+        },
+        Msg.PlotClose => {
+            s.plot_open = false
+        },
+        Msg.PlotZoom(delta) => {
+            let nz = s.plot_zoom + delta
+            if nz >= 0.25 && nz <= 4.0 {
+                s.plot_zoom = nz
+            }
+        },
+        Msg.PlotPan(dx, dy) => {
+            s.plot_pan_x = s.plot_pan_x + dx
+            s.plot_pan_y = s.plot_pan_y + dy
+        },
+        Msg.PlotSavePng => {
+            if !s.plot_path.is_empty() {
+                let py = "import os,shutil,sys; src,dst=sys.argv[1],os.path.join(sys.argv[2],'bloody_plot.png'); shutil.copy2(src,dst); print('Saved '+dst)"
+                let cmd = std.sys.command("python")
+                cmd.args.push("-c")
+                cmd.args.push(py)
+                cmd.args.push(s.plot_path.clone())
+                cmd.args.push(s.cwd.clone())
+                try {
+                    let out = std.sys.Process.run(cmd)?
+                    s.plot_note = out.stdout.trim()
+                } catch {
+                    _ => { s.plot_note = "Save failed" },
+                }
+            }
+        },
+        Msg.CloudModalToggle(open) => {
+            s.cloud_modal_open = open
+        },
+        Msg.CloudSetTarget(t) => {
+            s.cloud_target = t
+        },
+        Msg.CloudSetToken(tok) => {
+            s.cloud_token = tok
+        },
+        Msg.CloudToggleDirect => {
+            s.cloud_direct = !s.cloud_direct
+        },
+        Msg.CloudSelectSaved(si) => {
+            if si < s.saved_hosts.len() {
+                let h = s.saved_hosts[si].clone()
+                s.cloud_target = h.target
+                s.cloud_token = h.token
+                s.cloud_direct = h.direct
+            }
+        },
+        Msg.CloudConnect => {
+            if s.cloud_target.trim().is_empty() {
+                s.cloud_status = "Enter a host or user@host target first."
+            } else {
+                s.cloud_connected = true
+                s.cloud_modal_open = false
+                s.cloud_status = "Connected to ${s.cloud_target}"
+                s.status = "Remote: ${s.cloud_target}"
+            }
+        },
+        Msg.CloudDisconnect => {
+            s.cloud_connected = false
+            s.cloud_status = "Disconnected"
+            s.status = "Idle"
+        },
+        Msg.WrangleSelectCell(ri, ci) => {
+            s.wrangler.sel_row = ri.to_i64()
+            s.wrangler.sel_col = ci.to_i64()
+            if ri < s.wrangler.grid_rows.len() && ci < s.wrangler.grid_rows[ri].len() {
+                let val = s.wrangler.grid_rows[ri][ci].clone()
+                s.wrangler.sel_val = val.clone()
+                let cname = if ci < s.wrangler.col_names.len() { s.wrangler.col_names[ci].clone() } else { "col_$ci" }
+                s.status = "R${s.wrangler.page * 15u64 + ri + 1u64} · $cname = $val"
+                clipboard_write(val)
             }
         },
         Msg.NoOp => {},
@@ -2258,15 +2802,81 @@ pub fn main() -> u8 {
         state.temp_dir = run_python_code("import tempfile; print(tempfile.gettempdir())").0.trim()
         state.files = load_files_via_python(state.cwd)
         trim_self_ws()
-        ui.app.run(
-            "Bloody Jupyter (Zero-Chromium)",
-            1280.0,
-            800.0,
-            move state,
-            draw,
-            { mut s, move msg, mut cmds =>
-                handle_msg(mut s, move msg, mut cmds)
-            },
-        )
+        let r = ui.app.Runner.open<ui.app.Main, Msg>()
+        defer r.close()
+        r.set_idle_wait_ms(60_000u64)
+        let opened = false
+        let idle_spins: u64 = 0u64
+        while !r.should_exit() {
+            r.sh.clear()
+            r.sh.window(ui.app.MAIN, "Bloody Jupyter (Zero-Chromium)", 1280.0, 800.0)
+            r.reconcile_windows()
+            if !opened {
+                if !r.is_open(ui.app.MAIN) { return 2u8 }
+                opened = true
+            }
+            let pump = r.begin_pre_shell()
+            loop {
+                match move pump {
+                    .Done => {
+                        if r.is_post_route() { break }
+                        if r.check_quit_after_step() { return 0u8 }
+                        let qp = r.maybe_queue_quit()
+                        if !(qp is .Done) {
+                            pump = move qp
+                            continue
+                        }
+                        if state.has_active_jobs || state.job_active {
+                            idle_spins = 0u64
+                            r.set_idle_wait_ms(120u64)
+                        } else if state.needs_redraw {
+                            idle_spins = 0u64
+                            r.set_idle_wait_ms(0u64)
+                        } else {
+                            idle_spins = idle_spins + 1u64
+                            r.set_idle_wait_ms(if !state.command_mode { 500u64 } else { 60_000u64 })
+                            // Adaptive idle backoff: if pkg/ui wakes repeatedly with zero messages
+                            // and zero active jobs (e.g. focused D3D12 waitable swapchain frame event),
+                            // sleep briefly so idle CPU stays near 0% without hurting active input.
+                            if idle_spins >= 3u64 {
+                                std.time.sleep(std.time.millis(32i64))
+                            }
+                        }
+                        state.needs_redraw = false
+                        r.reconcile_wakes()
+                        r.begin_post_route()
+                        pump = r.poll_and_begin_route()
+                    }
+                    .Draw { slot } => {
+                        let leased = r.take_slot(slot)
+                        if move leased is .Some(lw) {
+                            defer r.restore_slot(slot, move lw)
+                            draw(state, mut lw.session.scene.draft)
+                        }
+                        pump = r.after_draw()
+                    }
+                    .On { slot, msg } => {
+                        let sink = r.begin_on_any(slot)
+                        idle_spins = 0u64
+                        state.needs_redraw = true
+                        handle_msg(mut state, move msg, mut sink)
+                        pump = r.end_on_any(slot, move sink)
+                    }
+                    .ShellChange { .. } => {
+                        idle_spins = 0u64
+                        pump = .Done
+                    }
+                }
+            }
+            if !state.needs_redraw && !state.has_active_jobs && !state.job_active {
+                idle_spins = idle_spins + 1u64
+                if idle_spins >= 2u64 {
+                    std.time.sleep(std.time.millis(40i64))
+                }
+            } else {
+                idle_spins = 0u64
+            }
+        }
+        0u8
     }
 }

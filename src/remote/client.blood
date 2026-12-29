@@ -1,0 +1,87 @@
+namespace bloody_jupyter.remote.client
+
+// BJRP v1 client configuration, SSH target parsing, and request JSON builders.
+
+pub struct ClientConfig {
+    pub target: str = ""
+    pub host: str = "127.0.0.1"
+    pub port: u16 = 8942u16
+    pub token: str = ""
+    pub direct: bool = false
+    pub use_ssh_tunnel: bool = false
+}
+
+pub fn parse_target(raw: str, default_port: u16) -> ClientConfig {
+    let t = raw.trim()
+    let is_ssh = t.contains("@")
+    let host = t.clone()
+    let port = default_port
+    if !is_ssh && t.contains(":") {
+        let parts = t.split(":")
+        if parts.len() == 2u64 {
+            host = parts[0].trim()
+            port = (parts[1].trim().parse_u64() ?? default_port.to_u64()).to_u16()
+        }
+    }
+    ClientConfig {
+        target: t,
+        host: host.clone(),
+        port,
+        token: "",
+        direct: !is_ssh,
+        use_ssh_tunnel: is_ssh,
+    }
+}
+
+pub fn build_auth_req_json(token: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"token\":")
+    std.json.push_str_with(mut b, token, std.json.PutStrOptions {})
+    b.push_str("}")
+    std.bytes.Bytes.into_str(move b) ?? "{\"token\":\"\"}"
+}
+
+pub fn build_exec_req_json(code: str, cell_type: str, cell_id: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"code\":")
+    std.json.push_str_with(mut b, code, std.json.PutStrOptions {})
+    b.push_str(",\"cell_type\":")
+    std.json.push_str_with(mut b, cell_type, std.json.PutStrOptions {})
+    b.push_str(",\"cell_id\":")
+    std.json.push_str_with(mut b, cell_id, std.json.PutStrOptions {})
+    b.push_str("}")
+    std.bytes.Bytes.into_str(move b) ?? "{}"
+}
+
+pub fn build_wrangle_req_json(var_name: str, filter_text: str, page: u64, flags: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"var_name\":")
+    std.json.push_str_with(mut b, var_name, std.json.PutStrOptions {})
+    b.push_str(",\"filter\":")
+    std.json.push_str_with(mut b, filter_text, std.json.PutStrOptions {})
+    b.push_str(",\"page\":$page,\"flags\":")
+    std.json.push_str_with(mut b, flags, std.json.PutStrOptions {})
+    b.push_str("}")
+    std.bytes.Bytes.into_str(move b) ?? "{}"
+}
+
+test "parse_target distinguishes ssh and direct ip:port" {
+    let ssh = parse_target("ubuntu@10.0.0.5", 8942u16)
+    assert ssh.use_ssh_tunnel == true
+    assert ssh.direct == false
+    assert ssh.port == 8942u16
+
+    let direct = parse_target("192.168.1.20:9001", 8942u16)
+    assert direct.use_ssh_tunnel == false
+    assert direct.direct == true
+    assert direct.host == "192.168.1.20"
+    assert direct.port == 9001u16
+}
+
+test "client json builders encode safely" {
+    let auth = build_auth_req_json("bj_test")
+    assert auth == "{\"token\":\"bj_test\"}"
+    let exec = build_exec_req_json("print(\"hi\")", "code", "cell-0")
+    assert exec.contains("\"cell_type\":\"code\"")
+    assert exec.contains("\"cell_id\":\"cell-0\"")
+}

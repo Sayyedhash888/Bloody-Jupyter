@@ -20,3 +20,4 @@ native/win-x64/webview/
 native/win-x64/webview2/
 native/win-x64/zeromq/
 native/unix/webview/
+AGENTS.md

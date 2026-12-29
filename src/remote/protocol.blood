@@ -1,0 +1,266 @@
+namespace bloody_jupyter.remote.protocol
+
+// Bloody Jupyter Remote Protocol (BJRP v1)
+// Framed binary+JSON TCP protocol:
+//   [4-byte big-endian u32 payload_len][1-byte u8 msg_type][3-byte reserved][payload...]
+
+pub const BJRP_HEADER_LEN: u64 = 8u64
+pub const BJRP_MAX_PAYLOAD: u64 = 67108864u64 // 64 MiB safety ceiling
+pub const BJRP_DEFAULT_PORT: u16 = 8942u16
+pub const BJRP_DEFAULT_BIND: str = "127.0.0.1"
+pub const BJRP_TOKEN_PREFIX: str = "bj_"
+
+// Auth message types
+pub const MSG_AUTH_REQ: u8 = 0x01u8
+pub const MSG_AUTH_OK: u8 = 0x02u8
+pub const MSG_AUTH_ERR: u8 = 0x03u8
+
+// Filesystem message types
+pub const MSG_FS_LIST: u8 = 0x10u8
+pub const MSG_FS_READ: u8 = 0x11u8
+pub const MSG_FS_WRITE: u8 = 0x12u8
+pub const MSG_FS_OP: u8 = 0x13u8
+
+// Execution message types
+pub const MSG_EXEC_REQ: u8 = 0x20u8
+pub const MSG_EXEC_STREAM: u8 = 0x21u8
+pub const MSG_EXEC_DONE: u8 = 0x22u8
+pub const MSG_PNG_BLOB: u8 = 0x23u8
+pub const MSG_INTERRUPT: u8 = 0x24u8
+
+// Data Wrangler message types
+pub const MSG_WRANGLE_REQ: u8 = 0x30u8
+pub const MSG_WRANGLE_RES: u8 = 0x31u8
+
+// Variable Inspector message types
+pub const MSG_VARS_REQ: u8 = 0x40u8
+pub const MSG_VARS_RES: u8 = 0x41u8
+
+@derive(Copy, Eq, Show)
+pub struct FrameHeader {
+    pub payload_len: u32
+    pub msg_type: u8
+    pub reserved0: u8 = 0u8
+    pub reserved1: u8 = 0u8
+    pub reserved2: u8 = 0u8
+}
+
+pub struct Frame {
+    pub msg_type: u8
+    pub payload: Vec<u8>
+}
+
+@derive(Eq, Show)
+pub enum ProtocolError {
+    ShortHeader { got: u64 },
+    PayloadTooLarge { len: u64 },
+    TruncatedPayload { expected: u64, got: u64 },
+    InvalidTokenFormat,
+}
+
+// Encode an 8-byte big-endian BJRP v1 header into a new Vec<u8>.
+pub fn encode_header(msg_type: u8, payload_len: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(BJRP_HEADER_LEN)
+    out.push(((payload_len >> 24u32) & 0xFFu32).to_u8())
+    out.push(((payload_len >> 16u32) & 0xFFu32).to_u8())
+    out.push(((payload_len >> 8u32) & 0xFFu32).to_u8())
+    out.push((payload_len & 0xFFu32).to_u8())
+    out.push(msg_type)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    move out
+}
+
+// Decode an 8-byte big-endian BJRP v1 header from a byte slice.
+pub fn decode_header(bytes: [u8]) -> FrameHeader fails { ProtocolError } {
+    if bytes.len() < BJRP_HEADER_LEN {
+        fail ProtocolError.ShortHeader { got: bytes.len() }
+    }
+    let b0 = bytes[0].to_u32()
+    let b1 = bytes[1].to_u32()
+    let b2 = bytes[2].to_u32()
+    let b3 = bytes[3].to_u32()
+    let len = (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
+    if len.to_u64() > BJRP_MAX_PAYLOAD {
+        fail ProtocolError.PayloadTooLarge { len: len.to_u64() }
+    }
+    FrameHeader {
+        payload_len: len,
+        msg_type: bytes[4],
+        reserved0: bytes[5],
+        reserved1: bytes[6],
+        reserved2: bytes[7],
+    }
+}
+
+// Encode a complete BJRP v1 frame (8-byte header + payload bytes).
+pub fn encode_frame(msg_type: u8, payload: [u8]) -> Vec<u8> fails { ProtocolError } {
+    if payload.len() > BJRP_MAX_PAYLOAD {
+        fail ProtocolError.PayloadTooLarge { len: payload.len() }
+    }
+    let header = encode_header(msg_type, payload.len().to_u32())
+    let out: Vec<u8> = Vec.with_capacity(BJRP_HEADER_LEN + payload.len())
+    for i in 0..header.len() {
+        out.push(header[i])
+    }
+    for i in 0..payload.len() {
+        out.push(payload[i])
+    }
+    move out
+}
+
+// Encode a UTF-8 JSON string as a BJRP v1 frame.
+pub fn encode_json_frame(msg_type: u8, json: str) -> Vec<u8> fails { ProtocolError } {
+    let raw = std.bytes.of_str(json)
+    encode_frame(msg_type, raw.view_of())?
+}
+
+// Decode a complete BJRP v1 frame from a byte slice.
+pub fn decode_frame(raw: [u8]) -> Frame fails { ProtocolError } {
+    let hdr = decode_header(raw)?
+    let need = BJRP_HEADER_LEN + hdr.payload_len.to_u64()
+    if raw.len() < need {
+        fail ProtocolError.TruncatedPayload { expected: need, got: raw.len() }
+    }
+    let payload: Vec<u8> = Vec.with_capacity(hdr.payload_len.to_u64())
+    for i in BJRP_HEADER_LEN..need {
+        payload.push(raw[i])
+    }
+    Frame {
+        msg_type: hdr.msg_type,
+        payload: move payload,
+    }
+}
+
+// Constant-time session token comparison using std.crypto.ct_eq.
+pub fn verify_token(expected: str, provided: str) -> bool {
+    let a = std.bytes.of_str(expected)
+    let b = std.bytes.of_str(provided)
+    std.crypto.ct_eq(a.view_of(), b.view_of())
+}
+
+// Generate a 32-hex-char session token prefixed with `bj_` from a 128-bit seed pair.
+pub fn format_token(hi: u64, lo: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(BJRP_TOKEN_PREFIX)
+    b.push_hex(hi, 16u64, std.enc.Case.Lower)
+    b.push_hex(lo, 16u64, std.enc.Case.Lower)
+    std.bytes.Bytes.into_str(move b) ?? "bj_00000000000000000000000000000000"
+}
+
+// Validate that a relative workspace path cannot escape the host root directory.
+pub fn is_safe_rel_path(rel: str) -> bool {
+    let trimmed = rel.trim()
+    if trimmed.is_empty() || trimmed == "." {
+        return true
+    }
+    if trimmed.starts_with("/") || trimmed.starts_with("\\") {
+        return false
+    }
+    if trimmed.len() >= 2u64 && trimmed[1u64..2u64] == ":" {
+        return false
+    }
+    let norm = trimmed.replace("\\", "/")
+    for seg in norm.split("/") {
+        if seg == ".." {
+            return false
+        }
+    }
+    true
+}
+
+// Human-readable name for a BJRP v1 message type.
+pub fn msg_type_name(msg_type: u8) -> str {
+    match msg_type {
+        0x01u8 => "AUTH_REQ",
+        0x02u8 => "AUTH_OK",
+        0x03u8 => "AUTH_ERR",
+        0x10u8 => "FS_LIST",
+        0x11u8 => "FS_READ",
+        0x12u8 => "FS_WRITE",
+        0x13u8 => "FS_OP",
+        0x20u8 => "EXEC_REQ",
+        0x21u8 => "EXEC_STREAM",
+        0x22u8 => "EXEC_DONE",
+        0x23u8 => "PNG_BLOB",
+        0x24u8 => "INTERRUPT",
+        0x30u8 => "WRANGLE_REQ",
+        0x31u8 => "WRANGLE_RES",
+        0x40u8 => "VARS_REQ",
+        0x41u8 => "VARS_RES",
+        _ => "UNKNOWN",
+    }
+}
+
+test "BJRP v1 frame header encode/decode round-trip" {
+    let hdr_bytes = encode_header(MSG_EXEC_REQ, 0x00010203u32)
+    assert hdr_bytes.len() == 8u64
+    assert hdr_bytes[0] == 0x00u8
+    assert hdr_bytes[1] == 0x01u8
+    assert hdr_bytes[2] == 0x02u8
+    assert hdr_bytes[3] == 0x03u8
+    assert hdr_bytes[4] == MSG_EXEC_REQ
+    assert hdr_bytes[5] == 0u8
+    assert hdr_bytes[6] == 0u8
+    assert hdr_bytes[7] == 0u8
+
+    let decoded = try { decode_header(hdr_bytes.view_of())? } catch {
+        _ => {
+            assert false
+            FrameHeader { payload_len: 0u32, msg_type: 0u8 }
+        },
+    }
+    assert decoded.payload_len == 0x00010203u32
+    assert decoded.msg_type == MSG_EXEC_REQ
+}
+
+test "BJRP v1 json frame round-trip and bounds checks" {
+    let frame_bytes = try { encode_json_frame(MSG_AUTH_REQ, "{\"token\":\"bj_abc\"}")? } catch {
+        _ => {
+            assert false
+            let empty: Vec<u8> = Vec.new()
+            move empty
+        },
+    }
+    let decoded = try { decode_frame(frame_bytes.view_of())? } catch {
+        _ => {
+            assert false
+            Frame { msg_type: 0u8, payload: Vec.new() }
+        },
+    }
+    assert decoded.msg_type == MSG_AUTH_REQ
+    let text = std.text.from_utf8_lossy(decoded.payload.view_of())
+    assert text == "{\"token\":\"bj_abc\"}"
+
+    // Short header rejected
+    let short_hdr: Vec<u8> = Vec.new()
+    short_hdr.push(0u8)
+    let got_short = try {
+        let _ = decode_header(short_hdr.view_of())?
+        false
+    } catch {
+        ProtocolError.ShortHeader { .. } => true,
+        _ => false,
+    }
+    assert got_short == true
+}
+
+test "BJRP v1 constant-time token verification and format" {
+    let tok = format_token(0x0123456789abcdefu64, 0xfedcba9876543210u64)
+    assert tok.starts_with("bj_")
+    assert tok.len() == 35u64
+    assert verify_token(tok, tok) == true
+    assert verify_token(tok, "bj_00000000000000000000000000000000") == false
+    assert verify_token(tok, "wrong") == false
+}
+
+test "BJRP v1 path traversal safety guard" {
+    assert is_safe_rel_path("") == true
+    assert is_safe_rel_path("notebooks/demo.ipynb") == true
+    assert is_safe_rel_path("data/sales.csv") == true
+    assert is_safe_rel_path("../etc/passwd") == false
+    assert is_safe_rel_path("a/../../b") == false
+    assert is_safe_rel_path("/etc/passwd") == false
+    assert is_safe_rel_path("C:\\Windows\\System32") == false
+}

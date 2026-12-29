@@ -286,6 +286,223 @@ class KernelBridge:
         )
         return self._eval_json(snippet, timeout=20.0)
 
+    def chart_data(
+        self,
+        var_name: str = "df",
+        chart_type: str = "scatter",
+        x_col: str = "",
+        y_col: str = "",
+        hue_col: str = "",
+        log_x: bool = False,
+        log_y: bool = False,
+        trendline: bool = True,
+        max_points: int = 5000,
+    ) -> Dict[str, Any]:
+        """Compute full-dataset chart payloads (scatter, hist+kde, box, bar, line, hexbin) inside the live kernel."""
+        snippet = (
+            "import json as _bj_json, math as _bj_math\n"
+            "import numpy as _bj_np, pandas as _bj_pd\n"
+            f"_bj_df = globals().get({var_name!r})\n"
+            f"_bj_ct = {chart_type!r}\n"
+            f"_bj_xc = {x_col!r}\n"
+            f"_bj_yc = {y_col!r}\n"
+            f"_bj_hc = {hue_col!r}\n"
+            f"_bj_lx = {bool(log_x)!r}\n"
+            f"_bj_ly = {bool(log_y)!r}\n"
+            f"_bj_tr = {bool(trendline)!r}\n"
+            f"_bj_mp = {int(max_points)}\n"
+            "if _bj_df is None or not hasattr(_bj_df, 'columns'):\n"
+            "    print(_bj_json.dumps({'ok': False, 'error': 'DataFrame not found'}))\n"
+            "else:\n"
+            "    _bj_out = {'ok': True, 'chart_type': _bj_ct, 'total_rows': int(len(_bj_df)), 'x_col': _bj_xc, 'y_col': _bj_yc, 'hue_col': _bj_hc}\n"
+            "    _bj_num = list(_bj_df.select_dtypes(include='number').columns)\n"
+            "    if not _bj_xc and _bj_num: _bj_xc = _bj_num[0]\n"
+            "    if not _bj_yc and len(_bj_num) > 1: _bj_yc = _bj_num[1]\n"
+            "    elif not _bj_yc: _bj_yc = _bj_xc\n"
+            "    _bj_out['x_col'] = _bj_xc; _bj_out['y_col'] = _bj_yc\n"
+            "    def _bj_log_arr(arr, do_log):\n"
+            "        if not do_log: return arr\n"
+            "        return _bj_np.log10(_bj_np.maximum(arr, 1e-9))\n"
+            "    if _bj_ct == 'scatter' and _bj_xc in _bj_df.columns and _bj_yc in _bj_df.columns:\n"
+            "        _cols = [_bj_xc, _bj_yc] + ([_bj_hc] if _bj_hc and _bj_hc in _bj_df.columns else [])\n"
+            "        _sub = _bj_df[_cols].dropna().copy()\n"
+            "        _sub['_bj_row'] = _sub.index.astype(str)\n"
+            "        _xv = _bj_pd.to_numeric(_sub[_bj_xc], errors='coerce').to_numpy(dtype=float)\n"
+            "        _yv = _bj_pd.to_numeric(_sub[_bj_yc], errors='coerce').to_numpy(dtype=float)\n"
+            "        _mask = _bj_np.isfinite(_xv) & _bj_np.isfinite(_yv)\n"
+            "        if _bj_lx: _mask &= (_xv > 0)\n"
+            "        if _bj_ly: _mask &= (_yv > 0)\n"
+            "        _xv, _yv = _bj_log_arr(_xv[_mask], _bj_lx), _bj_log_arr(_yv[_mask], _bj_ly)\n"
+            "        _sub = _sub.iloc[_bj_np.where(_mask)[0]]\n"
+            "        _bj_out['sampled_from'] = int(len(_xv))\n"
+            "        if _bj_tr and len(_xv) >= 2:\n"
+            "            _sl, _ic = _bj_np.polyfit(_xv, _yv, 1)\n"
+            "            _pred = _sl * _xv + _ic\n"
+            "            _sst = float(_bj_np.sum((_yv - _yv.mean())**2))\n"
+            "            _sse = float(_bj_np.sum((_yv - _pred)**2))\n"
+            "            _r2 = 1.0 - (_sse / _sst) if _sst > 0 else 0.0\n"
+            "            _bj_out['trend'] = {'slope': float(_sl), 'intercept': float(_ic), 'r2': round(float(_r2), 4)}\n"
+            "        _idx = _bj_np.linspace(0, len(_xv)-1, min(len(_xv), _bj_mp), dtype=int) if len(_xv) > _bj_mp else _bj_np.arange(len(_xv))\n"
+            "        _cats = []\n"
+            "        _hv = _sub[_bj_hc].astype(str).to_numpy() if (_bj_hc and _bj_hc in _sub.columns) else None\n"
+            "        if _hv is not None:\n"
+            "            _cats = sorted(list(_bj_pd.Series(_hv).value_counts().head(8).index))\n"
+            "        _bj_out['categories'] = _cats\n"
+            "        _rv = _sub['_bj_row'].to_numpy()\n"
+            "        _bj_out['points'] = [[round(float(_xv[i]),4), round(float(_yv[i]),4), (str(_hv[i]) if _hv is not None else ''), str(_rv[i])] for i in _idx]\n"
+            "    elif _bj_ct == 'hist' and _bj_xc in _bj_df.columns:\n"
+            "        _s = _bj_pd.to_numeric(_bj_df[_bj_xc], errors='coerce').dropna().to_numpy(dtype=float)\n"
+            "        if _bj_lx: _s = _bj_log_arr(_s[_s > 0], True)\n"
+            "        if len(_s) > 0:\n"
+            "            _cnts, _edges = _bj_np.histogram(_s, bins=24)\n"
+            "            _kde_x = _bj_np.linspace(float(_edges[0]), float(_edges[-1]), 48)\n"
+            "            _std = float(_s.std()) or 1.0\n"
+            "            _bw = 1.06 * _std * (len(_s) ** -0.2)\n"
+            "            _sub_s = _s[_bj_np.linspace(0, len(_s)-1, min(len(_s), 800), dtype=int)]\n"
+            "            _kde_y = []\n"
+            "            for _kx in _kde_x:\n"
+            "                _d = (_kx - _sub_s) / _bw\n"
+            "                _kde_y.append(float(_bj_np.mean(_bj_np.exp(-0.5 * _d * _d)) / (_bw * 2.506628)))\n"
+            "            _scale = float(_cnts.max()) / max(max(_kde_y), 1e-9)\n"
+            "            _bj_out['bins'] = [int(c) for c in _cnts]\n"
+            "            _bj_out['edges'] = [round(float(e), 4) for e in _edges]\n"
+            "            _bj_out['kde'] = [[round(float(_kde_x[i]),4), round(float(_kde_y[i]*_scale),4)] for i in range(len(_kde_x))]\n"
+            "            _bj_out['sampled_from'] = int(len(_s))\n"
+            "    elif _bj_ct == 'box' and _bj_yc in _bj_df.columns:\n"
+            "        _groups = []\n"
+            "        if _bj_hc and _bj_hc in _bj_df.columns:\n"
+            "            for _gn, _gdf in list(_bj_df.groupby(_bj_hc))[:10]:\n"
+            "                _vals = _bj_pd.to_numeric(_gdf[_bj_yc], errors='coerce').dropna().to_numpy(dtype=float)\n"
+            "                if _bj_ly: _vals = _bj_log_arr(_vals[_vals > 0], True)\n"
+            "                if len(_vals) > 0:\n"
+            "                    _q1,_med,_q3 = _bj_np.percentile(_vals, [25,50,75])\n"
+            "                    _iqr = _q3 - _q1\n"
+            "                    _wlo = float(_vals[_vals >= _q1 - 1.5*_iqr].min())\n"
+            "                    _whi = float(_vals[_vals <= _q3 + 1.5*_iqr].max())\n"
+            "                    _out = int(((_vals < _q1 - 1.5*_iqr) | (_vals > _q3 + 1.5*_iqr)).sum())\n"
+            "                    _groups.append({'label':str(_gn)[:16],'n':int(len(_vals)),'min':round(_wlo,3),'q1':round(float(_q1),3),'med':round(float(_med),3),'q3':round(float(_q3),3),'max':round(_whi,3),'outliers':_out})\n"
+            "        else:\n"
+            "            _vals = _bj_pd.to_numeric(_bj_df[_bj_yc], errors='coerce').dropna().to_numpy(dtype=float)\n"
+            "            if _bj_ly: _vals = _bj_log_arr(_vals[_vals > 0], True)\n"
+            "            if len(_vals) > 0:\n"
+            "                _q1,_med,_q3 = _bj_np.percentile(_vals, [25,50,75])\n"
+            "                _iqr = _q3 - _q1\n"
+            "                _groups.append({'label':str(_bj_yc)[:16],'n':int(len(_vals)),'min':round(float(_vals.min()),3),'q1':round(float(_q1),3),'med':round(float(_med),3),'q3':round(float(_q3),3),'max':round(float(_vals.max()),3),'outliers':int(((_vals < _q1-1.5*_iqr)|(_vals > _q3+1.5*_iqr)).sum())})\n"
+            "        _bj_out['groups'] = _groups\n"
+            "    elif _bj_ct == 'bar' and _bj_xc in _bj_df.columns:\n"
+            "        if _bj_yc in _bj_num and _bj_yc != _bj_xc:\n"
+            "            _agg = _bj_df.groupby(_bj_xc)[_bj_yc].mean().dropna().sort_values(ascending=False).head(14)\n"
+            "            _bj_out['bars'] = [{'label':str(k)[:16],'val':round(float(v),3)} for k,v in _agg.items()]\n"
+            "        else:\n"
+            "            _vc = _bj_df[_bj_xc].astype(str).value_counts().head(14)\n"
+            "            _bj_out['bars'] = [{'label':str(k)[:16],'val':int(v)} for k,v in _vc.items()]\n"
+            "    elif _bj_ct == 'line' and _bj_xc in _bj_df.columns:\n"
+            "        _vals = _bj_pd.to_numeric(_bj_df[_bj_xc], errors='coerce').dropna().to_numpy(dtype=float)\n"
+            "        if _bj_ly: _vals = _bj_log_arr(_vals[_vals > 0], True)\n"
+            "        _idx = _bj_np.linspace(0, len(_vals)-1, min(len(_vals), 360), dtype=int) if len(_vals) > 360 else _bj_np.arange(len(_vals))\n"
+            "        _bj_out['series'] = [[int(i), round(float(_vals[i]), 4)] for i in _idx]\n"
+            "        _bj_out['sampled_from'] = int(len(_vals))\n"
+            "    elif _bj_ct == 'hexbin' and _bj_xc in _bj_df.columns and _bj_yc in _bj_df.columns:\n"
+            "        _xv = _bj_pd.to_numeric(_bj_df[_bj_xc], errors='coerce').to_numpy(dtype=float)\n"
+            "        _yv = _bj_pd.to_numeric(_bj_df[_bj_yc], errors='coerce').to_numpy(dtype=float)\n"
+            "        _m = _bj_np.isfinite(_xv) & _bj_np.isfinite(_yv)\n"
+            "        _xv, _yv = _bj_log_arr(_xv[_m], _bj_lx), _bj_log_arr(_yv[_m], _bj_ly)\n"
+            "        _H, _xe, _ye = _bj_np.histogram2d(_xv, _yv, bins=[18, 12])\n"
+            "        _bj_out['grid'] = [[int(c) for c in row] for row in _H.tolist()]\n"
+            "        _bj_out['x_edges'] = [round(float(e),3) for e in _xe]\n"
+            "        _bj_out['y_edges'] = [round(float(e),3) for e in _ye]\n"
+            "        _bj_out['max_count'] = int(_H.max()) if _H.size else 1\n"
+            "        _bj_out['sampled_from'] = int(len(_xv))\n"
+            "    print(_bj_json.dumps(_bj_out))\n"
+        )
+        return self._eval_json(snippet, timeout=30.0)
+
+    def compare_data(
+        self,
+        base_var: str = "df",
+        target_var: str = "__staged__",
+        staged_code: str = "",
+        col_name: str = "",
+        col_b: str = "",
+    ) -> Dict[str, Any]:
+        """Compare two DataFrames (or raw vs staged Wrangler pipeline, or two columns) across schema, stats, distributions, and row diffs."""
+        snippet = (
+            "import json as _bj_json, numpy as _bj_np, pandas as _bj_pd\n"
+            f"_bj_bn = {base_var!r}\n"
+            f"_bj_tn = {target_var!r}\n"
+            f"_bj_sc = {staged_code!r}\n"
+            f"_bj_cn = {col_name!r}\n"
+            f"_bj_cb = {col_b!r}\n"
+            "def _bj_resolve(name, fallback):\n"
+            "    if name == '__staged__':\n"
+            "        _ns = dict(globals()); _ns['df_w'] = fallback.copy(); _ns['pd'] = _bj_pd; _ns['np'] = _bj_np\n"
+            "        if _bj_sc.strip():\n"
+            "            try: exec(_bj_sc, _ns)\n"
+            "            except Exception: pass\n"
+            "        return _ns.get('df_w', fallback.copy())\n"
+            "    return globals().get(name)\n"
+            "_bj_raw_ref = globals().get(_bj_bn) if _bj_bn != '__staged__' else globals().get(_bj_tn)\n"
+            "_bj_b = _bj_resolve(_bj_bn, _bj_raw_ref) if _bj_raw_ref is not None else None\n"
+            "if _bj_b is None or not hasattr(_bj_b, 'columns'):\n"
+            "    print(_bj_json.dumps({'ok': False, 'error': f'Baseline not found: {_bj_bn}'}))\n"
+            "else:\n"
+            "    _bj_t = _bj_resolve(_bj_tn, _bj_b if _bj_bn != '__staged__' else _bj_raw_ref)\n"
+            "    if _bj_t is None or not hasattr(_bj_t, 'columns'):\n"
+            "        print(_bj_json.dumps({'ok': False, 'error': f'Target not found: {_bj_tn}'}))\n"
+            "    else:\n"
+            "        def _kpi(d):\n"
+            "            r,c = d.shape\n"
+            "            n = int(d.isna().sum().sum()) if r*c else 0\n"
+            "            m = round(float(d.memory_usage(deep=True).sum()/(1024*1024)), 2)\n"
+            "            return {'rows': int(r), 'cols': int(c), 'nulls': n, 'mem_mb': m}\n"
+            "        _bcols = list(_bj_b.columns); _tcols = list(_bj_t.columns)\n"
+            "        _all = list(dict.fromkeys([str(x) for x in _bcols] + [str(x) for x in _tcols]))\n"
+            "        _schema = []\n"
+            "        for _c in _all:\n"
+            "            _inb = _c in _bj_b.columns; _int = _c in _bj_t.columns\n"
+            "            _st = 'same' if (_inb and _int) else ('added' if _int else 'removed')\n"
+            "            _bd = str(_bj_b[_c].dtype) if _inb else '—'\n"
+            "            _td = str(_bj_t[_c].dtype) if _int else '—'\n"
+            "            if _st == 'same' and _bd != _td: _st = 'dtype_changed'\n"
+            "            _bn_p = round(float(_bj_b[_c].isna().mean()*100), 1) if (_inb and len(_bj_b)>0) else None\n"
+            "            _tn_p = round(float(_bj_t[_c].isna().mean()*100), 1) if (_int and len(_bj_t)>0) else None\n"
+            "            _bnum = _inb and _bj_b[_c].dtype.kind in 'iuf'\n"
+            "            _tnum = _int and _bj_t[_c].dtype.kind in 'iuf'\n"
+            "            _schema.append({'name': _c, 'status': _st, 'base_dtype': _bd, 'tgt_dtype': _td, 'base_null_pct': _bn_p, 'tgt_null_pct': _tn_p, 'base_mean': round(float(_bj_b[_c].mean()), 3) if _bnum else None, 'tgt_mean': round(float(_bj_t[_c].mean()), 3) if _tnum else None, 'base_std': round(float(_bj_b[_c].std()), 3) if _bnum else None, 'tgt_std': round(float(_bj_t[_c].std()), 3) if _tnum else None})\n"
+            "        _num_both = [c for c in _bcols if c in _bj_t.columns and _bj_b[c].dtype.kind in 'iuf' and _bj_t[c].dtype.kind in 'iuf']\n"
+            "        _num_b = [c for c in _bcols if _bj_b[c].dtype.kind in 'iuf']\n"
+            "        _num_t = [c for c in _tcols if _bj_t[c].dtype.kind in 'iuf']\n"
+            "        _ov_a = _bj_cn if (_bj_cn in _num_b) else (_num_both[0] if _num_both else (_num_b[0] if _num_b else ''))\n"
+            "        _ov_b = _bj_cb if (_bj_cb in _num_t) else _ov_a\n"
+            "        _overlay = None\n"
+            "        if _ov_a and _ov_b and _ov_a in _bj_b.columns and _ov_b in _bj_t.columns:\n"
+            "            _bs = _bj_b[_ov_a].dropna().to_numpy(dtype=float); _ts = _bj_t[_ov_b].dropna().to_numpy(dtype=float)\n"
+            "            if len(_bs) and len(_ts):\n"
+            "                _lo = float(min(_bs.min(), _ts.min())); _hi = float(max(_bs.max(), _ts.max()))\n"
+            "                if _hi <= _lo: _hi = _lo + 1.0\n"
+            "                _bh,_edges = _bj_np.histogram(_bs, bins=20, range=(_lo,_hi))\n"
+            "                _th,_ = _bj_np.histogram(_ts, bins=20, range=(_lo,_hi))\n"
+            "                _overlay = {'col': _ov_a, 'col_b': _ov_b, 'base_bins': [int(x) for x in _bh], 'tgt_bins': [int(x) for x in _th], 'edges': [round(float(x),3) for x in _edges]}\n"
+            "        _diffs = []\n"
+            "        _common = [c for c in _bcols if c in _bj_t.columns][:8]\n"
+            "        for _idx in _bj_b.index[:250]:\n"
+            "            if _idx not in _bj_t.index:\n"
+            "                _diffs.append({'row': str(_idx), 'kind': 'dropped', 'changes': []})\n"
+            "            else:\n"
+            "                _ch = []\n"
+            "                for _c in _common:\n"
+            "                    _bv = _bj_b.loc[_idx, _c]; _tv = _bj_t.loc[_idx, _c]\n"
+            "                    _bsn = (_bv != _bv); _tsn = (_tv != _tv)\n"
+            "                    if _bsn != _tsn or (not _bsn and not _tsn and str(_bv) != str(_tv)):\n"
+            "                        _ch.append({'col': str(_c), 'before': 'NULL' if _bsn else str(_bv)[:18], 'after': 'NULL' if _tsn else str(_tv)[:18]})\n"
+            "                if _ch:\n"
+            "                    _diffs.append({'row': str(_idx), 'kind': 'modified', 'changes': _ch})\n"
+            "            if len(_diffs) >= 40: break\n"
+            "        _dfs = [k for k,v in globals().items() if not k.startswith('_') and hasattr(v,'columns') and hasattr(v,'head')]\n"
+            "        print(_bj_json.dumps({'ok': True, 'base_kpi': _kpi(_bj_b), 'tgt_kpi': _kpi(_bj_t), 'schema': _schema, 'overlay': _overlay, 'num_cols': _num_both, 'num_cols_b': _num_b, 'num_cols_t': _num_t, 'row_diffs': _diffs, 'df_vars': sorted(_dfs)}))\n"
+        )
+        return self._eval_json(snippet, timeout=30.0)
+
     def complete_code(self, code: str, cursor_pos: int, timeout: float = 5.0) -> Dict[str, Any]:
         """Request real kernel autocompletions via ipykernel `complete_request`."""
         self.start()
@@ -401,7 +618,7 @@ def list_workspace_files(root: Optional[str] = None, subpath: str = "") -> Dict[
     if not target.is_dir():
         return {"root": str(base), "current": str(target), "subpath": "", "files": []}
 
-    allowed = {".ipynb", ".py", ".csv", ".parquet", ".sql", ".md", ".json", ".txt"}
+    allowed = {".ipynb", ".py", ".csv", ".tsv", ".parquet", ".xlsx", ".xls", ".sql", ".md", ".json", ".txt"}
     dirs: List[Dict[str, Any]] = []
     files: List[Dict[str, Any]] = []
 
@@ -538,7 +755,7 @@ def fetch_ai_models(provider: str, api_key: str = "", base_url: str = "") -> Dic
     else:
         url = urls.get(provider, urls["openai"])
 
-    headers = {"Accept": "application/json", "User-Agent": "bloody-jupyter/0.2.2"}
+    headers = {"Accept": "application/json", "User-Agent": "bloody-jupyter/0.3.3"}
     if api_key and provider != "ollama":
         headers["Authorization"] = f"Bearer {api_key}"
 
@@ -625,6 +842,26 @@ def handle_rpc_loop() -> int:
                     include_summary=bool(req.get("include_summary", False)),
                     nulls_only=bool(req.get("nulls_only", False)),
                 )
+            elif method == "chart_data":
+                result = bridge.chart_data(
+                    var_name=req.get("var_name", "df"),
+                    chart_type=req.get("chart_type", "scatter"),
+                    x_col=req.get("x_col", ""),
+                    y_col=req.get("y_col", ""),
+                    hue_col=req.get("hue_col", ""),
+                    log_x=bool(req.get("log_x", False)),
+                    log_y=bool(req.get("log_y", False)),
+                    trendline=bool(req.get("trendline", True)),
+                    max_points=int(req.get("max_points", 5000) or 5000),
+                )
+            elif method == "compare_data":
+                result = bridge.compare_data(
+                    base_var=req.get("base_var", "df"),
+                    target_var=req.get("target_var", "__staged__"),
+                    staged_code=req.get("staged_code", ""),
+                    col_name=req.get("col_name", ""),
+                    col_b=req.get("col_b", ""),
+                )
             elif method == "complete_code":
                 result = bridge.complete_code(req.get("code", ""), int(req.get("cursor_pos", 0) or 0))
             elif method == "list_kernels":
@@ -673,8 +910,34 @@ def handle_rpc_loop() -> int:
                 result = save_notebook_dict(p, req.get("cells", []), req.get("metadata"))
             elif method == "open_file":
                 p = Path(req.get("path", "") or os.environ.get("BLOODY_JUPYTER_OPEN_FILE", ""))
-                if p.suffix.lower() == ".ipynb":
+                ext = p.suffix.lower()
+                if ext == ".ipynb":
                     result = {"kind": "notebook", **load_notebook_dict(p)}
+                elif ext in (".csv", ".tsv", ".parquet", ".xlsx", ".xls", ".json"):
+                    import re as _re
+                    stem = _re.sub(r"[^0-9a-zA-Z_]+", "_", p.stem).strip("_") or "data"
+                    if stem[0].isdigit():
+                        stem = f"df_{stem}"
+                    path_r = repr(str(p))
+                    if ext == ".csv":
+                        loader = f"import pandas as pd\n{stem} = pd.read_csv({path_r})"
+                    elif ext == ".tsv":
+                        loader = f"import pandas as pd\n{stem} = pd.read_csv({path_r}, sep='\\t')"
+                    elif ext == ".parquet":
+                        loader = f"import pandas as pd\n{stem} = pd.read_parquet({path_r})"
+                    elif ext in (".xlsx", ".xls"):
+                        loader = f"import pandas as pd\n{stem} = pd.read_excel({path_r})"
+                    else:
+                        loader = f"import pandas as pd\n{stem} = pd.read_json({path_r})"
+                    exec_res = bridge.execute_cell(loader, cwd=str(p.parent))
+                    result = {
+                        "kind": "dataframe",
+                        "path": str(p),
+                        "title": p.name,
+                        "ext": ext,
+                        "var_name": stem,
+                        "load_status": exec_res.get("status", "ok"),
+                    }
                 else:
                     result = {"kind": "text", "path": str(p), "title": p.name, "content": p.read_text(encoding="utf-8", errors="replace")}
             elif method == "shutdown":

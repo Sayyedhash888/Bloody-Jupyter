@@ -1,0 +1,69 @@
+namespace bloody_jupyter.remote.lite_client
+
+// BJRP v1 Lite Client configuration, SSH target parsing, and Wrangler v3 request builders.
+
+pub struct LiteClientConfig {
+    pub target: str = ""
+    pub host: str = "127.0.0.1"
+    pub port: u16 = 8942u16
+    pub token: str = ""
+    pub direct: bool = false
+    pub use_ssh_tunnel: bool = false
+}
+
+pub fn parse_target(raw: str, default_port: u16) -> LiteClientConfig {
+    let t = raw.trim()
+    let is_ssh = t.contains("@")
+    let host = t.clone()
+    let port = default_port
+    if !is_ssh && t.contains(":") {
+        let parts = t.split(":")
+        if parts.len() == 2u64 {
+            host = parts[0].trim()
+            port = (parts[1].trim().parse_u64() ?? default_port.to_u64()).to_u16()
+        }
+    }
+    LiteClientConfig {
+        target: t,
+        host: host.clone(),
+        port,
+        token: "",
+        direct: !is_ssh,
+        use_ssh_tunnel: is_ssh,
+    }
+}
+
+pub fn build_wrangle_v3_req_json(
+    var_name: str,
+    filter_expr: str,
+    steps_json: str,
+    page: u64,
+    page_size: u64,
+    code_target: str,
+) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"var_name\":")
+    std.json.push_str_with(mut b, var_name, std.json.PutStrOptions {})
+    b.push_str(",\"filter\":")
+    std.json.push_str_with(mut b, filter_expr, std.json.PutStrOptions {})
+    b.push_str(",\"steps\":")
+    b.push_str(if steps_json.trim().is_empty() { "[]" } else { steps_json })
+    b.push_str(",\"page\":$page,\"page_size\":$page_size,\"code_target\":")
+    std.json.push_str_with(mut b, code_target, std.json.PutStrOptions {})
+    b.push_str("}")
+    std.bytes.Bytes.into_str(move b) ?? "{}"
+}
+
+pub fn ssh_tunnel_cmd(local_port: u16, remote_port: u16, ssh_target: str) -> str {
+    "ssh -N -L $local_port:127.0.0.1:$remote_port $ssh_target"
+}
+
+test "lite_client builds wrangler v3 request and ssh tunnel command" {
+    let req = build_wrangle_v3_req_json("df", "age > 25", "[]", 0u64, 50u64, "polars")
+    assert req.contains("\"var_name\":\"df\"")
+    assert req.contains("\"page_size\":50")
+    assert req.contains("\"code_target\":\"polars\"")
+
+    let cmd = ssh_tunnel_cmd(54321u16, 8942u16, "ubuntu@gpu-vm")
+    assert cmd == "ssh -N -L 54321:127.0.0.1:8942 ubuntu@gpu-vm"
+}
