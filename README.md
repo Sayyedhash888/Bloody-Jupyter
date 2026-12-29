@@ -5,6 +5,92 @@ Ultra-lightweight, native desktop Jupyter notebook client written in the **Blood
 - **Repository:** <https://github.com/Sayyedhash888/Bloody-Jupyter>
 - **PyPI:** <https://pypi.org/project/bloody-jupyter/>
 
+## Screenshots
+
+### Normal Mode — Pro Data Wrangler (`bloody jupyter`)
+Auto-opens on DataFrame outputs with `Grid` / `Stats` / `Corr` / `Code` views, SVG mini-histograms, sortable column headers, full-dataset null counts, `Nulls Only`, `Drop NA`, `Fill NA`, `Dedup`, `Trim`, `One-Hot`, `Scale 0-1`, `NaN` highlighting, click-to-copy cells, and `Export CSV`.
+
+![Normal Mode Pro Data Wrangler](assets/screenshots/normal-data-wrangler.png)
+
+### Lite Mode — Zero-Chromium Pro Data Wrangler (`bloody jupyter lite`)
+Native GPU Data Wrangler with exact full-dataset profiling (`20,640 × 10 · 207 nulls · 0 dup · 1.73 MB`), 8-bin mini-histograms, sortable headers, numeric filters (`>5`, `<100`), column & row pagination, and one-click transforms.
+
+![Lite Mode Pro Data Wrangler](assets/screenshots/lite-data-wrangler.png)
+
+### Task Manager Footprint — `Bloody` vs. `Bloody Lite`
+Measured live on Windows with the same notebook workspace open: `Bloody` (WebView2/Chromium) vs. `Bloody Lite` (Zero-Chromium Native GPU sitting at **`19.5 MB`**).
+
+![Task Manager RAM Comparison](assets/screenshots/task-manager-ram.png)
+
+## Architecture & Workflows
+
+### 1. System Architecture
+
+```mermaid
+flowchart LR
+    CLI["bloody CLI (Python)"] -->|"bloody jupyter"| Normal["Bloody (Native Host + System WebView)"]
+    CLI -->|"bloody jupyter lite"| Lite["Bloody Lite (Blood Native GPU / pkg/ui)"]
+
+    Normal -->|"ZeroMQ / Pipe RPC"| Kernel["Persistent ipykernel Session"]
+    Normal -->|"In-Browser Storage"| LS["localStorage (Themes & BYOK Keys)"]
+
+    Lite -->|"Non-Blocking Spawn"| Worker["Detached pythonw Worker (MPLBACKEND=Agg)"]
+    Lite -->|"Persistent Config"| CFG["~/.bloody-jupyter/config.json"]
+
+    Kernel --> DW["Auto-Open Pro Data Wrangler"]
+    Worker --> DW
+    DW --> Views["Grid / Stats / Corr / Code / Export CSV"]
+```
+
+### 2. Lite Non-Blocking Execution Flow
+
+```mermaid
+sequenceDiagram
+    participant UI as Bloody Lite UI Thread
+    participant W as pythonw Worker (CREATE_NO_WINDOW)
+    participant FS as Temp Files (.out / .done)
+
+    UI->>W: spawn_bg_python(script, args, seq)
+    Note over UI: Returns immediately (UI never freezes)
+    W->>W: Set MPLBACKEND=Agg & run cells
+    W->>W: Save any Matplotlib figures to temp PNG
+    W->>FS: Write result to bloody_job_<seq>.out
+    W->>FS: Write exit code to bloody_job_<seq>.done
+    loop Every 120ms (PollJob)
+        UI->>FS: std.sys.Fs.exists(.done)
+    end
+    FS-->>UI: .done detected
+    UI->>FS: Read .out & cleanup temp files
+    Note over UI: Auto-open Data Wrangler if output is DataFrame
+```
+
+### 3. Pro Data Wrangler Transform Pipeline
+
+```mermaid
+flowchart TD
+    DF["Raw DataFrame (cell output)"] --> Trim["Trim Whitespace"]
+    Trim --> NA["Drop NA / Fill NA (median + mode)"]
+    NA --> Dedup["Dedup Rows"]
+    Dedup --> Nulls["Nulls Only Filter"]
+    Nulls --> Filter["Text or Numeric Filter (>5, <=100)"]
+    Filter --> Sort["Sort Column (ASC / DESC)"]
+    Sort --> Grid["Grid View + Mini-Histograms"]
+    Sort --> Stats["Stats View (describe)"]
+    Sort --> Corr["Corr View (Pearson r)"]
+    Sort --> Code["Code View (Pandas pipeline)"]
+    Sort --> CSV["Export CSV"]
+```
+
+### 4. Idle RAM Footprint Comparison (MB, Windows)
+
+```mermaid
+xychart-beta
+    title "Idle UI Memory Footprint (Lower is Better)"
+    x-axis ["Bloody Lite (GPU)", "Bloody Normal (WebView2)", "Electron / JupyterLab"]
+    y-axis "RAM (MB)" 0 --> 600
+    bar [20, 231, 450]
+```
+
 ## Quickstart (End Users)
 
 ```bash
