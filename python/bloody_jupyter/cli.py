@@ -135,6 +135,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                 cloud_env["BLOODY_JUPYTER_REMOTE_PORT"] = str(local_port)
                 cloud_env["BLOODY_JUPYTER_REMOTE_TARGET"] = target
             else:
+                if direct:
+                    sys.stderr.write(
+                        "WARNING: --direct sends UNENCRYPTED TCP traffic (including tokens, code, and outputs).\n"
+                        "         Use SSH tunneling (omit --direct with user@host) for remote connections.\n"
+                    )
                 cloud_env["BLOODY_JUPYTER_REMOTE_HOST"] = host_or_ssh
                 cloud_env["BLOODY_JUPYTER_REMOTE_PORT"] = str(port)
                 cloud_env["BLOODY_JUPYTER_REMOTE_TARGET"] = target

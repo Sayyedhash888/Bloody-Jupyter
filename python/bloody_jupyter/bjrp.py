@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import atexit
 import base64
+import collections
 import hmac
 import json
 import os
@@ -19,11 +20,14 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
+from . import __version__
 from .lite_worker import PersistentSession, format_wrangler_legacy_text, run_wrangler_on_df
 from .lite_wrangler_v3 import active_wrangler_engine, execute_wrangler_v3
 
@@ -33,6 +37,7 @@ BJRP_HEADER_LEN = 8
 BJRP_MAX_PAYLOAD = 64 * 1024 * 1024
 BJRP_DEFAULT_BIND = "127.0.0.1"
 BJRP_DEFAULT_PORT = 8942
+BJRP_MAX_RETAINED_JOBS = 32
 
 # Message types
 MSG_AUTH_REQ = 0x01
@@ -49,6 +54,8 @@ MSG_EXEC_STREAM = 0x21
 MSG_EXEC_DONE = 0x22
 MSG_PNG_BLOB = 0x23
 MSG_INTERRUPT = 0x24
+MSG_JOB_STATUS = 0x25
+MSG_JOB_ATTACH = 0x26
 
 MSG_WRANGLE_REQ = 0x30
 MSG_WRANGLE_RES = 0x31
@@ -134,6 +141,29 @@ def resolve_safe_path(root: Path, rel: str) -> Path:
     return target
 
 
+def _atomic_write_text(path: Path, content: str, mode: Optional[int] = None) -> None:
+    """Write UTF-8 text atomically via a temp file in the same directory."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        if mode is not None and os.name == "posix":
+            os.chmod(tmp_path, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+        if mode is not None and os.name == "posix":
+            os.chmod(path, mode)
+    except Exception:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
 def config_path() -> Path:
     return Path.home() / ".bloody-jupyter" / "config.json"
 
@@ -153,6 +183,11 @@ def load_saved_hosts() -> List[Dict[str, Any]]:
 def save_host_entry(target: str, token: str = "", direct: bool = False) -> None:
     p = config_path()
     p.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "posix":
+        try:
+            os.chmod(p.parent, 0o700)
+        except OSError:
+            pass
     cfg: Dict[str, Any] = {}
     if p.is_file():
         try:
@@ -165,7 +200,7 @@ def save_host_entry(target: str, token: str = "", direct: bool = False) -> None:
     hosts = [h for h in hosts if h.get("target") != target]
     hosts.insert(0, {"target": target, "token": token, "direct": direct})
     cfg["saved_hosts"] = hosts[:12]
-    p.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    _atomic_write_text(p, json.dumps(cfg, indent=2), mode=0o600)
 
 
 def find_free_local_port() -> int:
@@ -241,8 +276,62 @@ class SshTunnel:
         self.stop()
 
 
+@dataclass
+class _ExecutionJob:
+    """Tracks one cell execution with an ordered event buffer for replay/reattach."""
+
+    job_id: str
+    created_at: float = field(default_factory=time.time)
+    finished_at: Optional[float] = None
+    status: str = "running"  # running | done | interrupted | error
+    result: Optional[Dict[str, Any]] = None
+    events: List[Tuple[int, int, bytes]] = field(default_factory=list)
+    cond: threading.Condition = field(default_factory=threading.Condition)
+    _next_seq: int = 0
+
+    def append_event(self, msg_type: int, payload: bytes) -> int:
+        with self.cond:
+            seq = self._next_seq
+            self._next_seq += 1
+            self.events.append((seq, msg_type, payload))
+            self.cond.notify_all()
+            return seq
+
+    def append_json(self, msg_type: int, obj: Dict[str, Any]) -> int:
+        return self.append_event(msg_type, json.dumps(obj).encode("utf-8"))
+
+    def finish(self, res: Dict[str, Any]) -> None:
+        if res.get("interrupted"):
+            status = "interrupted"
+        elif res.get("ok"):
+            status = "done"
+        else:
+            status = "error"
+        payload = json.dumps(res).encode("utf-8")
+        with self.cond:
+            self.result = res
+            self.status = status
+            self.finished_at = time.time()
+            seq = self._next_seq
+            self._next_seq += 1
+            self.events.append((seq, MSG_EXEC_DONE, payload))
+            self.cond.notify_all()
+
+    def summary(self) -> Dict[str, Any]:
+        with self.cond:
+            return {
+                "job_id": self.job_id,
+                "status": self.status,
+                "created_at": self.created_at,
+                "finished_at": self.finished_at,
+                "event_count": len(self.events),
+                "ok": None if self.result is None else bool(self.result.get("ok")),
+                "interrupted": False if self.result is None else bool(self.result.get("interrupted")),
+            }
+
+
 class BJRPHost:
-    """Headless BJRP v1 TCP server hosting a persistent Python workspace."""
+    """Headless BJRP v1 TCP server hosting a persistent Python worker workspace."""
 
     def __init__(
         self,
@@ -260,20 +349,127 @@ class BJRPHost:
         self.session = PersistentSession(cwd=str(self.workspace_root))
         self._stop = threading.Event()
         self._sock: Optional[socket.socket] = None
+        self._jobs_lock = threading.Lock()
+        self._jobs: Dict[str, _ExecutionJob] = {}
+        self._job_order: Deque[str] = collections.deque(maxlen=BJRP_MAX_RETAINED_JOBS)
+        self._active_job_id: Optional[str] = None
 
     def startup_banner(self) -> str:
-        mode = "Lite Host (single-worker)" if self.lite_mode else "Host"
+        mode = "Lite Worker Host" if self.lite_mode else "Worker Host"
         sub = "bloody jupyter lite cloud" if self.lite_mode else "bloody jupyter cloud"
         return (
-            f"Bloody Jupyter v0.3.3 — Headless {mode}\n"
-            f"Listening on {self.bind_ip}:{self.port}\n"
+            f"Bloody Jupyter v{__version__} — Headless {mode}\n"
+            f"Runtime:       persistent Python worker (not full ipykernel)\n"
+            f"Listening on:  {self.bind_ip}:{self.port}\n"
             f"Workspace:     {self.workspace_root}\n"
             f"Session Token: {self.token}\n\n"
             f"Connect via SSH tunnel (recommended):\n"
             f"  {sub} user@<vm-host> --token {self.token}\n\n"
-            f"Connect directly:\n"
+            f"Connect directly (WARNING: --direct sends UNENCRYPTED TCP traffic!):\n"
             f"  {sub} {self.bind_ip}:{self.port} --token {self.token} --direct\n"
         )
+
+    def _register_job(self, job: _ExecutionJob) -> None:
+        with self._jobs_lock:
+            if len(self._job_order) == self._job_order.maxlen:
+                oldest = self._job_order[0]
+                if oldest != self._active_job_id:
+                    self._jobs.pop(oldest, None)
+            self._job_order.append(job.job_id)
+            self._jobs[job.job_id] = job
+            self._active_job_id = job.job_id
+
+    def _get_job(self, job_id: Optional[str] = None) -> Optional[_ExecutionJob]:
+        with self._jobs_lock:
+            if job_id:
+                return self._jobs.get(job_id)
+            if self._active_job_id and self._active_job_id in self._jobs:
+                return self._jobs[self._active_job_id]
+            if self._job_order:
+                return self._jobs.get(self._job_order[-1])
+            return None
+
+    def _start_exec_job(self, req: Dict[str, Any]) -> _ExecutionJob:
+        job_id = "job_" + secrets.token_hex(6)
+        job = _ExecutionJob(job_id=job_id)
+        self._register_job(job)
+
+        code = req.get("code", "")
+        cell_type = req.get("cell_type", "code")
+
+        def _on_stream(stream_name: str, text: str) -> None:
+            if text:
+                job.append_json(
+                    MSG_EXEC_STREAM,
+                    {"job_id": job_id, "stream": stream_name, "text": text},
+                )
+
+        def _run() -> None:
+            try:
+                res = self.session.execute(
+                    code,
+                    cell_type=cell_type,
+                    cwd=str(self.workspace_root),
+                    on_stream=_on_stream,
+                )
+                for fp in res.get("png_paths", []):
+                    try:
+                        png_bytes = Path(fp).read_bytes()
+                        job.append_event(MSG_PNG_BLOB, png_bytes)
+                    except OSError:
+                        pass
+                res = dict(res)
+                res["job_id"] = job_id
+            except Exception as exc:
+                res = {
+                    "ok": False,
+                    "is_error": True,
+                    "interrupted": False,
+                    "job_id": job_id,
+                    "stdout": "",
+                    "stderr": str(exc),
+                    "result": "",
+                    "png_paths": [],
+                    "output": str(exc),
+                }
+            finally:
+                with self._jobs_lock:
+                    if self._active_job_id == job_id:
+                        self._active_job_id = None
+            job.finish(res)
+
+        t = threading.Thread(target=_run, name=f"bjrp-{job_id}", daemon=True)
+        t.start()
+        return job
+
+    def _stream_job_to_conn(
+        self,
+        job: _ExecutionJob,
+        conn: socket.socket,
+        send_lock: threading.Lock,
+        stop_event: threading.Event,
+        since_seq: int = 0,
+    ) -> None:
+        cursor = max(0, int(since_seq))
+        while not stop_event.is_set() and not self._stop.is_set():
+            with job.cond:
+                while cursor >= len(job.events) and job.status == "running" and not stop_event.is_set() and not self._stop.is_set():
+                    job.cond.wait(timeout=0.2)
+                batch = job.events[cursor:]
+                cursor = len(job.events)
+                finished = job.status != "running"
+
+            for _seq, msg_type, payload in batch:
+                try:
+                    with send_lock:
+                        send_frame(conn, msg_type, payload)
+                except OSError:
+                    return
+                if msg_type == MSG_EXEC_DONE:
+                    return
+
+            if finished and not batch:
+                return
 
     def _handle_fs_list(self, req: Dict[str, Any]) -> Dict[str, Any]:
         sub = req.get("path", "")
@@ -298,8 +494,7 @@ class BJRPHost:
     def _handle_fs_write(self, req: Dict[str, Any]) -> Dict[str, Any]:
         rel = req.get("path", "")
         target = resolve_safe_path(self.workspace_root, rel)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(str(req.get("content", "")), encoding="utf-8")
+        _atomic_write_text(target, str(req.get("content", "")))
         return {"ok": True, "path": rel}
 
     def _handle_fs_op(self, req: Dict[str, Any]) -> Dict[str, Any]:
@@ -314,9 +509,9 @@ class BJRPHost:
             if not target.exists():
                 if target.suffix.lower() == ".ipynb":
                     nb = {"cells": [{"cell_type": "code", "execution_count": None, "metadata": {}, "outputs": [], "source": []}], "metadata": {}, "nbformat": 4, "nbformat_minor": 5}
-                    target.write_text(json.dumps(nb, indent=1), encoding="utf-8")
+                    _atomic_write_text(target, json.dumps(nb, indent=1))
                 else:
-                    target.write_text("", encoding="utf-8")
+                    _atomic_write_text(target, "")
             return {"ok": True, "path": rel}
         if op == "rename":
             dst = resolve_safe_path(self.workspace_root, req.get("dst", ""))
@@ -330,114 +525,173 @@ class BJRPHost:
             return {"ok": True}
         return {"ok": False, "error": f"Unknown fs op: {op}"}
 
+    def _handle_job_status(self, req: Dict[str, Any]) -> Dict[str, Any]:
+        job_id = req.get("job_id")
+        if job_id:
+            job = self._get_job(str(job_id))
+            if job is None:
+                return {"ok": False, "error": f"Unknown job_id: {job_id}"}
+            return {"ok": True, "job": job.summary()}
+        with self._jobs_lock:
+            active = self._active_job_id
+            latest = self._job_order[-1] if self._job_order else None
+            jobs = [self._jobs[jid].summary() for jid in reversed(self._job_order) if jid in self._jobs]
+        return {"ok": True, "active_job_id": active, "latest_job_id": latest, "jobs": jobs}
+
+    def _handle_interrupt(self, req: Dict[str, Any]) -> Dict[str, Any]:
+        with self._jobs_lock:
+            active = self._active_job_id
+        requested = req.get("job_id")
+        if requested and active and str(requested) != active:
+            return {
+                "ok": True,
+                "interrupted": False,
+                "status": "not_running",
+                "job_id": str(requested),
+                "active_job_id": active,
+            }
+        if not active:
+            return {"ok": True, "interrupted": False, "status": "idle", "job_id": requested}
+        signaled = self.session.interrupt()
+        return {
+            "ok": True,
+            "interrupted": signaled,
+            "status": "interrupt_sent" if signaled else "interrupt_failed",
+            "job_id": active,
+        }
+
+    def _handle_wrangle(self, req: Dict[str, Any]) -> Dict[str, Any]:
+        target_var = str(req.get("var_name", "df")).strip() or "df"
+        if self.lite_mode and ("steps" in req or "code_target" in req):
+            if not target_var.isidentifier():
+                return {"ok": False, "error": f"Invalid variable name: {target_var!r}"}
+            if target_var not in self.session.ns:
+                return {"ok": False, "error": f"Variable not found: {target_var}"}
+            obj = self.session.ns[target_var]
+            return execute_wrangler_v3(
+                obj,
+                var_name=target_var,
+                steps=req.get("steps", []),
+                filter_text=req.get("filter", ""),
+                page=int(req.get("page", 0) or 0),
+                page_size=int(req.get("page_size", 50) or 50),
+                col_offset=int(req.get("col_offset", 0) or 0),
+                code_target=req.get("code_target", "pandas"),
+                do_export=bool(req.get("do_export", False)),
+                chart_cols=req.get("chart_cols"),
+            )
+        wres = self.session.wrangle(
+            target_var,
+            filter_text=req.get("filter", ""),
+            page=int(req.get("page", 0) or 0),
+            flags=req.get("flags", ""),
+        )
+        wres["legacy_text"] = format_wrangler_legacy_text(wres)
+        return wres
+
     def _handle_client(self, conn: socket.socket) -> None:
         authed = False
-        with conn:
-            while not self._stop.is_set():
-                frame = recv_frame(conn)
-                if frame is None:
-                    break
-                msg_type, payload = frame
-                try:
-                    req = json.loads(payload.decode("utf-8")) if payload else {}
-                except Exception as exc:
-                    send_json(conn, MSG_AUTH_ERR, {"ok": False, "error": f"Bad JSON: {exc}"})
-                    continue
+        send_lock = threading.Lock()
+        conn_closed = threading.Event()
 
-                if msg_type == MSG_AUTH_REQ:
-                    provided = str(req.get("token", ""))
-                    if verify_token(self.token, provided):
-                        authed = True
-                        send_json(
-                            conn,
-                            MSG_AUTH_OK,
-                            {
-                                "ok": True,
-                                "hostname": socket.gethostname(),
-                                "os": f"{platform.system()} {platform.release()}",
-                                "python": platform.python_version(),
-                                "wrangler_engine": active_wrangler_engine() if self.lite_mode else "pandas",
-                                "workspace": str(self.workspace_root),
-                                "lite_mode": self.lite_mode,
-                            },
-                        )
-                    else:
-                        send_json(conn, MSG_AUTH_ERR, {"ok": False, "error": "Invalid session token"})
-                    continue
+        def _send(msg_type: int, obj: Dict[str, Any]) -> None:
+            with send_lock:
+                send_json(conn, msg_type, obj)
 
-                if not authed:
-                    send_json(conn, MSG_AUTH_ERR, {"ok": False, "error": "Authentication required"})
-                    continue
+        try:
+            with conn:
+                while not self._stop.is_set():
+                    frame = recv_frame(conn)
+                    if frame is None:
+                        break
+                    msg_type, payload = frame
+                    try:
+                        req = json.loads(payload.decode("utf-8")) if payload else {}
+                    except Exception as exc:
+                        _send(MSG_AUTH_ERR, {"ok": False, "error": f"Bad JSON: {exc}"})
+                        continue
 
-                try:
-                    if msg_type == MSG_FS_LIST:
-                        send_json(conn, MSG_FS_LIST, self._handle_fs_list(req))
-                    elif msg_type == MSG_FS_READ:
-                        send_json(conn, MSG_FS_READ, self._handle_fs_read(req))
-                    elif msg_type == MSG_FS_WRITE:
-                        send_json(conn, MSG_FS_WRITE, self._handle_fs_write(req))
-                    elif msg_type == MSG_FS_OP:
-                        send_json(conn, MSG_FS_OP, self._handle_fs_op(req))
-                    elif msg_type == MSG_EXEC_REQ:
-                        res = self.session.execute(
-                            req.get("code", ""),
-                            cell_type=req.get("cell_type", "code"),
-                            cwd=str(self.workspace_root),
-                        )
-                        if res.get("stdout"):
-                            send_json(conn, MSG_EXEC_STREAM, {"stream": "stdout", "text": res["stdout"]})
-                        if res.get("stderr"):
-                            send_json(conn, MSG_EXEC_STREAM, {"stream": "stderr", "text": res["stderr"]})
-                        for fp in res.get("png_paths", []):
-                            try:
-                                png_bytes = Path(fp).read_bytes()
-                                send_frame(conn, MSG_PNG_BLOB, png_bytes)
-                            except OSError:
-                                pass
-                        send_json(conn, MSG_EXEC_DONE, res)
-                    elif msg_type == MSG_INTERRUPT:
-                        send_json(conn, MSG_EXEC_DONE, {"ok": True, "interrupted": True})
-                    elif msg_type == MSG_WRANGLE_REQ:
-                        if self.lite_mode and ("steps" in req or "code_target" in req):
-                            target_var = req.get("var_name", "df")
-                            obj = eval(target_var, self.session.ns)
-                            wres = execute_wrangler_v3(
-                                obj,
-                                var_name=target_var,
-                                steps=req.get("steps", []),
-                                filter_text=req.get("filter", ""),
-                                page=int(req.get("page", 0) or 0),
-                                page_size=int(req.get("page_size", 50) or 50),
-                                col_offset=int(req.get("col_offset", 0) or 0),
-                                code_target=req.get("code_target", "pandas"),
-                                do_export=bool(req.get("do_export", False)),
-                                chart_cols=req.get("chart_cols"),
+                    if msg_type == MSG_AUTH_REQ:
+                        provided = str(req.get("token", ""))
+                        if verify_token(self.token, provided):
+                            authed = True
+                            _send(
+                                MSG_AUTH_OK,
+                                {
+                                    "ok": True,
+                                    "version": __version__,
+                                    "hostname": socket.gethostname(),
+                                    "os": f"{platform.system()} {platform.release()}",
+                                    "python": platform.python_version(),
+                                    "wrangler_engine": active_wrangler_engine() if self.lite_mode else "pandas",
+                                    "workspace": str(self.workspace_root),
+                                    "lite_mode": self.lite_mode,
+                                    "mode": "lite_worker" if self.lite_mode else "worker",
+                                    "kernel_type": "persistent_python_worker",
+                                    "capabilities": ["stream", "interrupt", "job_attach", "fs_atomic"],
+                                },
                             )
                         else:
-                            wres = self.session.wrangle(
-                                req.get("var_name", "df"),
-                                filter_text=req.get("filter", ""),
-                                page=int(req.get("page", 0) or 0),
-                                flags=req.get("flags", ""),
+                            _send(MSG_AUTH_ERR, {"ok": False, "error": "Invalid session token"})
+                        continue
+
+                    if not authed:
+                        _send(MSG_AUTH_ERR, {"ok": False, "error": "Authentication required"})
+                        continue
+
+                    try:
+                        if msg_type == MSG_FS_LIST:
+                            _send(MSG_FS_LIST, self._handle_fs_list(req))
+                        elif msg_type == MSG_FS_READ:
+                            _send(MSG_FS_READ, self._handle_fs_read(req))
+                        elif msg_type == MSG_FS_WRITE:
+                            _send(MSG_FS_WRITE, self._handle_fs_write(req))
+                        elif msg_type == MSG_FS_OP:
+                            _send(MSG_FS_OP, self._handle_fs_op(req))
+                        elif msg_type == MSG_EXEC_REQ:
+                            job = self._start_exec_job(req)
+                            t = threading.Thread(
+                                target=self._stream_job_to_conn,
+                                args=(job, conn, send_lock, conn_closed, 0),
+                                daemon=True,
                             )
-                            wres["legacy_text"] = format_wrangler_legacy_text(wres)
-                        send_json(conn, MSG_WRANGLE_RES, wres)
-                    elif msg_type == MSG_VARS_REQ:
-                        vlist = self.session.inspect_vars()
-                        send_json(conn, MSG_VARS_RES, {"ok": True, "vars": vlist, "text": self.session.format_vars_text()})
-                    else:
-                        send_json(conn, MSG_EXEC_DONE, {"ok": False, "error": f"Unsupported msg_type: {msg_type:#x}"})
-                except PermissionError as exc:
-                    send_json(conn, msg_type, {"ok": False, "error": str(exc)})
-                except Exception as exc:
-                    send_json(conn, msg_type, {"ok": False, "error": str(exc)})
+                            t.start()
+                        elif msg_type == MSG_INTERRUPT:
+                            _send(MSG_INTERRUPT, self._handle_interrupt(req))
+                        elif msg_type == MSG_JOB_STATUS:
+                            _send(MSG_JOB_STATUS, self._handle_job_status(req))
+                        elif msg_type == MSG_JOB_ATTACH:
+                            job = self._get_job(req.get("job_id"))
+                            if job is None:
+                                _send(MSG_EXEC_DONE, {"ok": False, "error": "No matching job found"})
+                            else:
+                                since_seq = int(req.get("since_seq", 0) or 0)
+                                t = threading.Thread(
+                                    target=self._stream_job_to_conn,
+                                    args=(job, conn, send_lock, conn_closed, since_seq),
+                                    daemon=True,
+                                )
+                                t.start()
+                        elif msg_type == MSG_WRANGLE_REQ:
+                            _send(MSG_WRANGLE_RES, self._handle_wrangle(req))
+                        elif msg_type == MSG_VARS_REQ:
+                            vlist = self.session.inspect_vars()
+                            _send(MSG_VARS_RES, {"ok": True, "vars": vlist, "text": self.session.format_vars_text()})
+                        else:
+                            _send(MSG_EXEC_DONE, {"ok": False, "error": f"Unsupported msg_type: {msg_type:#x}"})
+                    except PermissionError as exc:
+                        _send(msg_type, {"ok": False, "error": str(exc)})
+                    except Exception as exc:
+                        _send(msg_type, {"ok": False, "error": str(exc)})
+        finally:
+            conn_closed.set()
 
     def serve_forever(self, print_banner: bool = True) -> None:
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         srv.bind((self.bind_ip, self.port))
         self.port = int(srv.getsockname()[1])
-        srv.listen(1 if self.lite_mode else 16)
+        srv.listen(8 if self.lite_mode else 16)
         srv.settimeout(0.5)
         self._sock = srv
         if print_banner:
@@ -449,11 +703,12 @@ class BJRPHost:
                     conn, _ = srv.accept()
                 except socket.timeout:
                     continue
-                if self.lite_mode:
-                    self._handle_client(conn)
-                else:
-                    t = threading.Thread(target=self._handle_client, args=(conn,), daemon=True)
-                    t.start()
+                except OSError:
+                    if self._stop.is_set():
+                        break
+                    raise
+                t = threading.Thread(target=self._handle_client, args=(conn,), daemon=True)
+                t.start()
         except KeyboardInterrupt:
             pass
         finally:
@@ -506,9 +761,11 @@ class BJRPClient:
             raise ConnectionError("BJRPClient is not connected.")
         return self.sock
 
-    def execute(self, code: str, cell_type: str = "code") -> Dict[str, Any]:
-        sock = self._assert_sock()
-        send_json(sock, MSG_EXEC_REQ, {"code": code, "cell_type": cell_type})
+    def _read_exec_stream(
+        self,
+        sock: socket.socket,
+        on_stream: Optional[Callable[[str, str], None]] = None,
+    ) -> Dict[str, Any]:
         streams: List[Dict[str, str]] = []
         pngs: List[bytes] = []
         while True:
@@ -517,7 +774,10 @@ class BJRPClient:
                 raise ConnectionError("Connection lost during execution.")
             mtype, payload = frame
             if mtype == MSG_EXEC_STREAM:
-                streams.append(json.loads(payload.decode("utf-8")))
+                ev = json.loads(payload.decode("utf-8"))
+                streams.append(ev)
+                if on_stream is not None:
+                    on_stream(ev.get("stream", "stdout"), ev.get("text", ""))
             elif mtype == MSG_PNG_BLOB:
                 pngs.append(payload)
             elif mtype == MSG_EXEC_DONE:
@@ -526,6 +786,48 @@ class BJRPClient:
                 res["png_blobs_count"] = len(pngs)
                 res["png_blobs"] = [base64.b64encode(b).decode("ascii") for b in pngs]
                 return res
+
+    def execute(
+        self,
+        code: str,
+        cell_type: str = "code",
+        on_stream: Optional[Callable[[str, str], None]] = None,
+    ) -> Dict[str, Any]:
+        sock = self._assert_sock()
+        send_json(sock, MSG_EXEC_REQ, {"code": code, "cell_type": cell_type})
+        return self._read_exec_stream(sock, on_stream=on_stream)
+
+    def interrupt(self, job_id: Optional[str] = None) -> Dict[str, Any]:
+        """Send MSG_INTERRUPT (over a control connection if this socket is busy)."""
+        sock = self._assert_sock()
+        req: Dict[str, Any] = {}
+        if job_id:
+            req["job_id"] = job_id
+        send_json(sock, MSG_INTERRUPT, req)
+        frame = recv_frame(sock)
+        return json.loads(frame[1].decode("utf-8")) if frame else {"ok": False}
+
+    def job_status(self, job_id: Optional[str] = None) -> Dict[str, Any]:
+        sock = self._assert_sock()
+        req: Dict[str, Any] = {}
+        if job_id:
+            req["job_id"] = job_id
+        send_json(sock, MSG_JOB_STATUS, req)
+        frame = recv_frame(sock)
+        return json.loads(frame[1].decode("utf-8")) if frame else {"ok": False}
+
+    def attach_job(
+        self,
+        job_id: Optional[str] = None,
+        since_seq: int = 0,
+        on_stream: Optional[Callable[[str, str], None]] = None,
+    ) -> Dict[str, Any]:
+        sock = self._assert_sock()
+        req: Dict[str, Any] = {"since_seq": since_seq}
+        if job_id:
+            req["job_id"] = job_id
+        send_json(sock, MSG_JOB_ATTACH, req)
+        return self._read_exec_stream(sock, on_stream=on_stream)
 
     def fs_list(self, path: str = "") -> Dict[str, Any]:
         sock = self._assert_sock()

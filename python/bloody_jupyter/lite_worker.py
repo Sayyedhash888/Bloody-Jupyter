@@ -29,7 +29,7 @@ import threading
 import time
 import traceback
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 
 PIPE_BUFFER_SIZE = 1024 * 1024
@@ -314,6 +314,31 @@ def format_wrangler_legacy_text(res: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+class _CallbackWriter(io.TextIOBase):
+    """Text stream wrapper that buffers output and forwards chunks to a callback."""
+
+    def __init__(self, stream_name: str, callback: Callable[[str, str], None]) -> None:
+        self._stream_name = stream_name
+        self._callback = callback
+        self._buf = io.StringIO()
+
+    def write(self, s: str) -> int:
+        if not s:
+            return 0
+        self._buf.write(s)
+        try:
+            self._callback(self._stream_name, s)
+        except Exception:
+            pass
+        return len(s)
+
+    def flush(self) -> None:
+        self._buf.flush()
+
+    def getvalue(self) -> str:
+        return self._buf.getvalue()
+
+
 class PersistentSession:
     """Holds a persistent Python namespace per notebook tab."""
 
@@ -323,7 +348,27 @@ class PersistentSession:
         self.cwd = cwd or os.getcwd()
         self.fig_seq = 0
         self._lock = threading.Lock()
+        self._exec_state_lock = threading.Lock()
+        self._exec_thread_id: Optional[int] = None
         self._mpl_plt = self._init_matplotlib()
+
+    def interrupt(self) -> bool:
+        """Raise KeyboardInterrupt inside the currently executing thread, if any."""
+        with self._exec_state_lock:
+            tid = self._exec_thread_id
+        if tid is None:
+            return False
+        res = ctypes.pythonapi.PyThreadState_SetAsyncExc(
+            ctypes.c_ulong(tid),
+            ctypes.py_object(KeyboardInterrupt),
+        )
+        if res == 0:
+            return False
+        if res > 1:
+            # Should never happen for a single thread id; clear the exception.
+            ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(tid), None)
+            return False
+        return True
 
     @staticmethod
     def _init_matplotlib() -> Any:
@@ -387,67 +432,92 @@ class PersistentSession:
                 pass
         return png_paths
 
-    def execute(self, code: str, cell_type: str = "code", cwd: Optional[str] = None) -> Dict[str, Any]:
+    def execute(
+        self,
+        code: str,
+        cell_type: str = "code",
+        cwd: Optional[str] = None,
+        on_stream: Optional[Callable[[str, str], None]] = None,
+    ) -> Dict[str, Any]:
         t0 = time.perf_counter()
         with self._lock:
-            if cwd and os.path.isdir(cwd):
-                self.cwd = os.path.abspath(cwd)
-                try:
-                    os.chdir(self.cwd)
-                except OSError:
-                    pass
-            self.exec_count += 1
-            buf = io.StringIO()
-            err = ""
-            res_txt = ""
-            pngs: List[str] = []
+            with self._exec_state_lock:
+                self._exec_thread_id = threading.get_ident()
+            try:
+                if cwd and os.path.isdir(cwd):
+                    self.cwd = os.path.abspath(cwd)
+                    try:
+                        os.chdir(self.cwd)
+                    except OSError:
+                        pass
+                self.exec_count += 1
+                if on_stream is not None:
+                    stdout_buf: io.TextIOBase = _CallbackWriter("stdout", on_stream)
+                    stderr_buf: io.TextIOBase = _CallbackWriter("stderr", on_stream)
+                else:
+                    stdout_buf = io.StringIO()
+                    stderr_buf = stdout_buf
+                err = ""
+                res_txt = ""
+                pngs: List[str] = []
 
-            stripped = code.strip()
-            if cell_type == "sql" or stripped.startswith("%%sql"):
-                query = stripped
-                if query.startswith("%%sql"):
-                    query = query[len("%%sql") :].strip()
-                try:
-                    with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
-                        res_txt = self._run_sql(query)
-                except Exception:
-                    err = traceback.format_exc()
-            else:
-                try:
-                    tree = ast.parse(code, mode="exec")
-                    with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
-                        if tree.body and isinstance(tree.body[-1], ast.Expr):
-                            last = tree.body.pop()
-                            if tree.body:
+                stripped = code.strip()
+                if cell_type == "sql" or stripped.startswith("%%sql"):
+                    query = stripped
+                    if query.startswith("%%sql"):
+                        query = query[len("%%sql") :].strip()
+                    try:
+                        with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+                            res_txt = self._run_sql(query)
+                    except KeyboardInterrupt:
+                        err = "KeyboardInterrupt: Execution interrupted (session state preserved)."
+                    except Exception:
+                        err = traceback.format_exc()
+                else:
+                    try:
+                        tree = ast.parse(code, mode="exec")
+                        with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+                            if tree.body and isinstance(tree.body[-1], ast.Expr):
+                                last = tree.body.pop()
+                                if tree.body:
+                                    exec(compile(tree, "<cell>", "exec"), self.ns)
+                                val = eval(compile(ast.Expression(last.value), "<cell>", "eval"), self.ns)
+                                if val is not None:
+                                    res_txt = _fmt_value(val)
+                            else:
                                 exec(compile(tree, "<cell>", "exec"), self.ns)
-                            val = eval(compile(ast.Expression(last.value), "<cell>", "eval"), self.ns)
-                            if val is not None:
-                                res_txt = _fmt_value(val)
-                        else:
-                            exec(compile(tree, "<cell>", "exec"), self.ns)
-                except KeyboardInterrupt:
-                    err = "KeyboardInterrupt: Execution interrupted (session state preserved)."
-                except Exception:
-                    err = traceback.format_exc()
-                pngs = self._flush_figures()
+                    except KeyboardInterrupt:
+                        err = "KeyboardInterrupt: Execution interrupted (session state preserved)."
+                    except Exception:
+                        err = traceback.format_exc()
+                    pngs = self._flush_figures()
 
-            stdout = buf.getvalue()
-            duration_ms = int((time.perf_counter() - t0) * 1000)
-            parts = [p for p in (stdout.strip(), res_txt.strip()) if p]
-            for fp in pngs:
-                parts.append(f"[Figure PNG: {fp}]")
-            combined = err.strip() if err else "\n".join(parts)
-            return {
-                "ok": not bool(err),
-                "is_error": bool(err),
-                "execution_count": self.exec_count,
-                "duration_ms": duration_ms,
-                "stdout": stdout,
-                "stderr": err,
-                "result": res_txt,
-                "png_paths": pngs,
-                "output": combined,
-            }
+                stdout = stdout_buf.getvalue()
+                captured_stderr = stderr_buf.getvalue() if stderr_buf is not stdout_buf else ""
+                if err:
+                    stderr_out = (captured_stderr + ("\n" if captured_stderr else "") + err)
+                else:
+                    stderr_out = captured_stderr
+                duration_ms = int((time.perf_counter() - t0) * 1000)
+                parts = [p for p in (stdout.strip(), res_txt.strip()) if p]
+                for fp in pngs:
+                    parts.append(f"[Figure PNG: {fp}]")
+                combined = stderr_out.strip() if err else "\n".join(parts)
+                return {
+                    "ok": not bool(err),
+                    "is_error": bool(err),
+                    "interrupted": err.startswith("KeyboardInterrupt:"),
+                    "execution_count": self.exec_count,
+                    "duration_ms": duration_ms,
+                    "stdout": stdout,
+                    "stderr": stderr_out,
+                    "result": res_txt,
+                    "png_paths": pngs,
+                    "output": combined,
+                }
+            finally:
+                with self._exec_state_lock:
+                    self._exec_thread_id = None
 
     def inspect_vars(self) -> List[Dict[str, Any]]:
         out: List[Dict[str, Any]] = []
