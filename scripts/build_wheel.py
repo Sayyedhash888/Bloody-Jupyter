@@ -380,6 +380,24 @@ def main() -> int:
             shutil.copy2(dll, dll_dest)
             print(f"Staged DLL:    {dll_dest} ({dll_dest.stat().st_size} bytes)", flush=True)
 
+    # 2a. On Linux, bundle libwgpu_native.so alongside the native binaries so PyPI
+    #     wheel installs work without a system-wide wgpu-native installation.
+    if platform.system().lower() == "linux":
+        wgpu_candidates = [
+            Path(os.environ["WGPU_NATIVE_DIR"]) / "libwgpu_native.so"
+            if os.environ.get("WGPU_NATIVE_DIR")
+            else None,
+            Path("/usr/local/lib/libwgpu_native.so"),
+            Path("/usr/lib/x86_64-linux-gnu/libwgpu_native.so"),
+            Path("/usr/lib/aarch64-linux-gnu/libwgpu_native.so"),
+        ]
+        for cand in wgpu_candidates:
+            if cand is not None and cand.is_file():
+                wgpu_dst = BIN_DIR / "libwgpu_native.so"
+                shutil.copy2(cand, wgpu_dst)
+                print(f"Staged SO:     {wgpu_dst} ({wgpu_dst.stat().st_size} bytes)", flush=True)
+                break
+
     # 2b. Stage UI assets alongside the Python package so `bloody jupyter` finds them from any cwd.
     ui_src = ROOT / "ui"
     ui_dst = ROOT / "python" / "bloody_jupyter" / "ui"

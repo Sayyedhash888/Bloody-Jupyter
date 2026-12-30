@@ -198,6 +198,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     env.setdefault("BLOODY_JUPYTER_PYTHON", sys.executable)
     env.setdefault("BLOODY_JUPYTER_VERSION", VERSION)
 
+    # Ensure bundled libwgpu_native.so (if present alongside the binary) is discoverable on Linux.
+    if sys.platform.startswith("linux") and (binary_path.parent / "libwgpu_native.so").is_file():
+        bin_dir_str = str(binary_path.parent)
+        existing_ld = env.get("LD_LIBRARY_PATH", "")
+        env["LD_LIBRARY_PATH"] = f"{bin_dir_str}:{existing_ld}" if existing_ld else bin_dir_str
+
     # Trim Edge WebView2 Chromium overhead on Windows while keeping full HTML/JS plot support.
     if platform.system().lower() == "windows" and not is_lite:
         env.setdefault(

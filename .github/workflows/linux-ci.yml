@@ -145,12 +145,14 @@ jobs:
           echo "=== max GLIBC symbol (bloody-lite) ==="
           objdump -T python/bloody_jupyter/bin/bloody-lite | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -n 5 || true
 
-      - name: Smoke-test CLI and Lite under Xvfb
+      - name: Smoke-test CLI and Lite under Xvfb (self-contained bundled libwgpu_native.so)
         run: |
+          test -f python/bloody_jupyter/bin/libwgpu_native.so
+          echo "=== Removing system /usr/local/lib/libwgpu_native* to prove wheel self-containment ==="
+          sudo rm -f /usr/local/lib/libwgpu_native*
+          sudo ldconfig
+          echo "=== Confirm ldd resolves bundled libwgpu_native.so via LD_LIBRARY_PATH ==="
+          LD_LIBRARY_PATH="$PWD/python/bloody_jupyter/bin" ldd python/bloody_jupyter/bin/bloody-lite | grep libwgpu_native
           xvfb-run -a timeout 5 python/bloody_jupyter/bin/bloody --help
-          echo "=== Lite headless startup probe (with stderr + software Vulkan) ==="
-          LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a timeout 4 python/bloody_jupyter/bin/bloody-lite 2>&1 || rc=$?; echo "bloody-lite exit=${rc:-0}"
-          echo "=== pkg/ui Linux backend check ==="
-          grep -rn "wgpu\|vulkan\|x11\|wayland\|WindowHost\|open_window" ~/.blood/ 2>/dev/null | head -n 30 || true
-          echo "=== installed vulkan ICDs ==="
-          ls -la /usr/share/vulkan/icd.d/ 2>/dev/null || true
+          echo "=== Lite headless startup probe (bundled libwgpu_native.so + software Vulkan) ==="
+          LIBGL_ALWAYS_SOFTWARE=1 LD_LIBRARY_PATH="$PWD/python/bloody_jupyter/bin" xvfb-run -a timeout 4 python/bloody_jupyter/bin/bloody-lite 2>&1 || rc=$?; echo "bloody-lite exit=${rc:-0}"
