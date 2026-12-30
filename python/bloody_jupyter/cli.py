@@ -28,7 +28,7 @@ from .bjrp import (
     save_host_entry,
 )
 
-VERSION = "0.3.5"
+VERSION = "0.3.6"
 
 
 def _binary_name(lite: bool = False) -> str:

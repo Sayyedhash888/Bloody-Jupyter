@@ -834,7 +834,7 @@ def fetch_ai_models(provider: str, api_key: str = "", base_url: str = "") -> Dic
     else:
         url = urls.get(provider, urls["openai"])
 
-    headers = {"Accept": "application/json", "User-Agent": "bloody-jupyter/0.3.5"}
+    headers = {"Accept": "application/json", "User-Agent": "bloody-jupyter/0.3.6"}
     if api_key and provider != "ollama":
         headers["Authorization"] = f"Bearer {api_key}"
 
