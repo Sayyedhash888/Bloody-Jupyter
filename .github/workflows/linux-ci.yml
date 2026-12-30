@@ -153,6 +153,6 @@ jobs:
           sudo ldconfig
           echo "=== Confirm ldd resolves bundled libwgpu_native.so via LD_LIBRARY_PATH ==="
           LD_LIBRARY_PATH="$PWD/python/bloody_jupyter/bin" ldd python/bloody_jupyter/bin/bloody-lite | grep libwgpu_native
-          xvfb-run -a timeout 5 python/bloody_jupyter/bin/bloody --help
+          LD_LIBRARY_PATH="$PWD/python/bloody_jupyter/bin" xvfb-run -a timeout 5 python/bloody_jupyter/bin/bloody --help
           echo "=== Lite headless startup probe (bundled libwgpu_native.so + software Vulkan) ==="
           LIBGL_ALWAYS_SOFTWARE=1 LD_LIBRARY_PATH="$PWD/python/bloody_jupyter/bin" xvfb-run -a timeout 4 python/bloody_jupyter/bin/bloody-lite 2>&1 || rc=$?; echo "bloody-lite exit=${rc:-0}"
