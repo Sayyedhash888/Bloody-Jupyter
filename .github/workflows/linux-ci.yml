@@ -14,7 +14,7 @@ permissions:
 jobs:
   linux-build-and-test:
     name: Linux x86_64 (build, tests, WebKitGTK + Lite check)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
 
     steps:
       - name: Checkout repository
@@ -112,5 +112,9 @@ jobs:
       - name: Smoke-test CLI and Lite under Xvfb
         run: |
           xvfb-run -a timeout 5 python/bloody_jupyter/bin/bloody --help
-          echo "=== Lite headless startup probe ==="
-          xvfb-run -a timeout 4 python/bloody_jupyter/bin/bloody-lite || rc=$?; echo "bloody-lite exit=$rc"
+          echo "=== Lite headless startup probe (with stderr + software Vulkan) ==="
+          LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a timeout 4 python/bloody_jupyter/bin/bloody-lite 2>&1 || rc=$?; echo "bloody-lite exit=${rc:-0}"
+          echo "=== pkg/ui Linux backend check ==="
+          grep -rn "wgpu\|vulkan\|x11\|wayland\|WindowHost\|open_window" ~/.blood/ 2>/dev/null | head -n 30 || true
+          echo "=== installed vulkan ICDs ==="
+          ls -la /usr/share/vulkan/icd.d/ 2>/dev/null || true

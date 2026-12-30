@@ -2839,7 +2839,10 @@ pub fn main() -> u8 {
             r.sh.window(ui.app.MAIN, "Bloody Jupyter (Zero-Chromium)", 1280.0, 800.0)
             r.reconcile_windows()
             if !opened {
-                if !r.is_open(ui.app.MAIN) { return 2u8 }
+                if !r.is_open(ui.app.MAIN) {
+                    std.sys.Stdio.eprintln("bloody-lite: failed to open native UI window (check DISPLAY/WAYLAND_DISPLAY and GPU/Vulkan/llvmpipe drivers; or use `bloody jupyter lite host` / `bloody jupyter`)")
+                    return 2u8
+                }
                 opened = true
             }
             let pump = r.begin_pre_shell()
