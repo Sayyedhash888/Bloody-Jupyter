@@ -15,6 +15,7 @@ from __future__ import annotations
 import ast
 import contextlib
 import ctypes
+import gc
 import io
 import json
 import math
@@ -339,6 +340,19 @@ class _CallbackWriter(io.TextIOBase):
         return self._buf.getvalue()
 
 
+def _trim_process_memory() -> None:
+    """Release freed Python/NumPy/Pandas heap pages back to the OS on Linux."""
+    if not sys.platform.startswith("linux"):
+        return
+    try:
+        gc.collect()
+        libc = ctypes.CDLL("libc.so.6")
+        if hasattr(libc, "malloc_trim"):
+            libc.malloc_trim(0)
+    except Exception:
+        pass
+
+
 class PersistentSession:
     """Holds a persistent Python namespace per notebook tab."""
 
@@ -498,6 +512,7 @@ class PersistentSession:
             finally:
                 with self._exec_state_lock:
                     self._exec_thread_id = None
+                _trim_process_memory()
 
             stdout = stdout_buf.getvalue() if stdout_buf is not None else ""
             captured_stderr = (

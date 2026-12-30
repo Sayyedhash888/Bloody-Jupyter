@@ -18,6 +18,7 @@
 #import <Cocoa/Cocoa.h>
 #else
 #include <gtk/gtk.h>
+#include <webkit2/webkit2.h>
 #endif
 
 #include <cstdio>
@@ -108,6 +109,40 @@ static std::string bj_call_python_bridge(const std::string &payload_json) {
     return resp;
 }
 
+#if !defined(__APPLE__)
+static void bj_tune_webkit_settings(webview_t w) {
+    if (!w) {
+        return;
+    }
+    void *controller = webview_get_native_handle(w, WEBVIEW_NATIVE_HANDLE_KIND_BROWSER_CONTROLLER);
+    if (!controller) {
+        return;
+    }
+    WebKitWebView *wk = WEBKIT_WEB_VIEW(controller);
+    WebKitSettings *settings = webkit_web_view_get_settings(wk);
+    if (settings) {
+        const char *hw_env = std::getenv("BLOODY_JUPYTER_WEBKIT_HW_ACCEL");
+        bool want_hw = (hw_env && (hw_env[0] == '1' || hw_env[0] == 't' || hw_env[0] == 'T'));
+        webkit_settings_set_hardware_acceleration_policy(
+            settings,
+            want_hw ? WEBKIT_HARDWARE_ACCELERATION_POLICY_ON_DEMAND
+                    : WEBKIT_HARDWARE_ACCELERATION_POLICY_NEVER
+        );
+        webkit_settings_set_enable_media_stream(settings, FALSE);
+        webkit_settings_set_enable_plugins(settings, FALSE);
+        webkit_settings_set_enable_developer_extras(settings, FALSE);
+        webkit_settings_set_javascript_can_open_windows_automatically(settings, FALSE);
+        webkit_settings_set_enable_hyperlink_auditing(settings, FALSE);
+        webkit_settings_set_enable_page_cache(settings, FALSE);
+    }
+    WebKitWebContext *ctx = webkit_web_view_get_context(wk);
+    if (ctx) {
+        webkit_web_context_set_cache_model(ctx, WEBKIT_CACHE_MODEL_DOCUMENT_VIEWER);
+        webkit_web_context_set_spell_checking_enabled(ctx, FALSE);
+    }
+}
+#endif
+
 extern "C" int webview_ensure_decorated(webview_t w) {
     if (!w) {
         return -1;
@@ -143,6 +178,7 @@ extern "C" int webview_ensure_decorated(webview_t w) {
             )
         );
     }
+    bj_tune_webkit_settings(w);
 #endif
     return 0;
 }

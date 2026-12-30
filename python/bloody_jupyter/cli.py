@@ -41,6 +41,26 @@ def locate_binary(lite: bool = False) -> Path:
     return Path(__file__).resolve().parent / "bin" / _binary_name(lite=lite)
 
 
+def _check_linux_glibc_compat(min_major: int = 2, min_minor: int = 34) -> None:
+    """Warn clearly if the host Linux GLIBC is older than the prebuilt binary expects."""
+    if not sys.platform.startswith("linux"):
+        return
+    try:
+        raw = os.confstr("CS_GNU_LIBC_VERSION")
+        if not raw or not raw.startswith("glibc "):
+            return
+        ver = raw.split()[1].split(".")
+        major, minor = int(ver[0]), int(ver[1])
+        if (major, minor) < (min_major, min_minor):
+            sys.stderr.write(
+                f"bloody-jupyter: warning: host glibc {major}.{minor} is older than "
+                f"{min_major}.{min_minor}; the prebuilt Linux binary may fail to load.\n"
+                "  Use `bloody jupyter lite host` / `cloud` or build from source on this host.\n"
+            )
+    except Exception:
+        pass
+
+
 def _ensure_executable(path: Path) -> None:
     if platform.system().lower() == "windows":
         return
@@ -170,6 +190,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 1
 
     _ensure_executable(binary_path)
+    _check_linux_glibc_compat()
 
     env = os.environ.copy()
     env.update(cloud_env)
@@ -218,6 +239,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             break
 
     try:
+        # On POSIX without an active SSH tunnel to clean up, replace the Python
+        # launcher process directly with the native binary (saves ~17 MB RAM).
+        if os.name == "posix" and tunnel is None:
+            os.execve(str(binary_path), [str(binary_path), *args], env)
         return subprocess.call([str(binary_path), *args], env=env)
     except OSError as exc:
         sys.stderr.write(

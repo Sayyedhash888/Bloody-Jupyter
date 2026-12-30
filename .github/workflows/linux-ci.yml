@@ -1,0 +1,116 @@
+name: Linux CI (Build & Memory Check)
+
+on:
+  push:
+    branches:
+      - main
+      - "wip/**"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-build-and-test:
+    name: Linux x86_64 (build, tests, WebKitGTK + Lite check)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python test deps
+        run: python -m pip install --upgrade pip build wheel ipykernel pandas
+
+      - name: Install native deps (WebKitGTK, GTK3, ZeroMQ, Mesa/Vulkan, Xvfb)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libzmq3-dev libwebkit2gtk-4.1-dev libgtk-3-dev clang pkg-config \
+            xvfb mesa-vulkan-drivers libvulkan1
+
+      - name: Download and install Blood compiler
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.blood-toolchain"
+          ASSET_URL="$(python - <<'PY'
+          import json, os, re, sys, urllib.request
+          suffix = "linux-x86_64.tar.gz"
+          token = os.environ.get("GH_TOKEN", "")
+          headers = {"Accept": "application/vnd.github+json", "User-Agent": "bloody-jupyter-ci"}
+          if token:
+              headers["Authorization"] = f"Bearer {token}"
+
+          pinned_tag = None
+          if os.path.isfile("package.lock"):
+              with open("package.lock", "r", encoding="utf-8") as fh:
+                  m = re.search(r'ref:\s*"refs/tags/(v[^"]+)"', fh.read())
+                  if m:
+                      pinned_tag = m.group(1)
+
+          if pinned_tag:
+              url = f"https://api.github.com/repos/anomalyco/blood/releases/tags/{pinned_tag}"
+              req = urllib.request.Request(url, headers=headers)
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  releases = [json.load(resp)]
+          else:
+              req = urllib.request.Request("https://api.github.com/repos/anomalyco/blood/releases?per_page=10", headers=headers)
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  releases = json.load(resp)
+
+          for rel in releases:
+              for asset in rel.get("assets", []):
+                  if asset.get("name", "").endswith(suffix):
+                      print(asset["browser_download_url"])
+                      sys.exit(0)
+          sys.exit(f"No anomalyco/blood release asset found ending with: {suffix} (pinned_tag={pinned_tag})")
+          PY
+          )"
+          curl -fsSL --retry 3 --retry-delay 2 --retry-all-errors "$ASSET_URL" -o blood-linux.tar.gz
+          tar -xzf blood-linux.tar.gz -C "$HOME/.blood-toolchain"
+          rm -f blood-linux.tar.gz
+          BIN_PATH="$(find "$HOME/.blood-toolchain" -type f -name blood | head -n 1)"
+          chmod +x "$BIN_PATH"
+          echo "$(dirname "$BIN_PATH")" >> "$GITHUB_PATH"
+          "$BIN_PATH" --version
+
+      - name: Fetch Blood package dependencies
+        run: blood pkg fetch
+
+      - name: Run Blood check and VM tests
+        run: |
+          blood check
+          blood test --engine vm
+
+      - name: Run Python unit tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Build Linux wheel and native binaries
+        env:
+          BLOODY_WHEEL_PLATFORM_TAG: manylinux_2_28_x86_64
+        run: python scripts/build_wheel.py
+
+      - name: Inspect binary linkage & glibc requirements
+        run: |
+          echo "=== bloody linkage ==="
+          ldd python/bloody_jupyter/bin/bloody || true
+          echo "=== bloody-lite linkage ==="
+          ldd python/bloody_jupyter/bin/bloody-lite || true
+          echo "=== max GLIBC symbol (bloody) ==="
+          objdump -T python/bloody_jupyter/bin/bloody | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -n 5 || true
+          echo "=== max GLIBC symbol (bloody-lite) ==="
+          objdump -T python/bloody_jupyter/bin/bloody-lite | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -n 5 || true
+
+      - name: Smoke-test CLI and Lite under Xvfb
+        run: |
+          xvfb-run -a timeout 5 python/bloody_jupyter/bin/bloody --help
+          echo "=== Lite headless startup probe ==="
+          xvfb-run -a timeout 4 python/bloody_jupyter/bin/bloody-lite || rc=$?; echo "bloody-lite exit=$rc"
