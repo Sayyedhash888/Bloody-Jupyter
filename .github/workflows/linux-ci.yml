@@ -38,6 +38,39 @@ jobs:
           echo "BLOOD_CC=/usr/bin/clang-18" >> "$GITHUB_ENV"
           echo "CXX=/usr/bin/clang++-18" >> "$GITHUB_ENV"
 
+      - name: Install wgpu-native v29 (Linux Lite GPU/Lavapipe renderer)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          WGPU_URL="$(python - <<'PY'
+          import json, os, sys, urllib.request
+          token = os.environ.get("GH_TOKEN", "")
+          headers = {"Accept": "application/vnd.github+json", "User-Agent": "bloody-jupyter-ci"}
+          if token:
+              headers["Authorization"] = f"Bearer {token}"
+          req = urllib.request.Request("https://api.github.com/repos/gfx-rs/wgpu-native/releases?per_page=20", headers=headers)
+          with urllib.request.urlopen(req, timeout=30) as resp:
+              releases = json.load(resp)
+          for rel in releases:
+              tag = rel.get("tag_name", "")
+              if tag.startswith("v29"):
+                  for asset in rel.get("assets", []):
+                      if asset.get("name", "") == "wgpu-linux-x86_64-release.zip":
+                          print(asset["browser_download_url"])
+                          sys.exit(0)
+          sys.exit("No gfx-rs/wgpu-native v29 wgpu-linux-x86_64-release.zip asset found")
+          PY
+          )"
+          echo "Resolved wgpu-native URL: $WGPU_URL"
+          curl -fsSL --retry 3 --retry-delay 2 "$WGPU_URL" -o /tmp/wgpu.zip
+          mkdir -p /tmp/wgpu
+          python -c "import zipfile; zipfile.ZipFile('/tmp/wgpu.zip').extractall('/tmp/wgpu')"
+          sudo cp -r /tmp/wgpu/include/* /usr/local/include/
+          sudo cp -r /tmp/wgpu/lib/* /usr/local/lib/
+          sudo ldconfig
+          ls -la /usr/local/include/webgpu/ /usr/local/lib/libwgpu*
+
       - name: Download and install Blood compiler
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
