@@ -25,7 +25,7 @@ from bloody_jupyter.lite_wrangler_v3 import (
 class TestDualBackendMetadata(unittest.TestCase):
     def test_pyproject_keeps_base_deps_lean_and_defines_lite_host_extra(self) -> None:
         text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
-        self.assertIn('version = "0.3.4"', text)
+        self.assertIn('version = "0.3.5"', text)
         self.assertIn("[project.optional-dependencies]", text)
         self.assertIn("lite-host = [", text)
         self.assertIn('"polars>=1.0"', text)
@@ -37,7 +37,7 @@ class TestDualBackendMetadata(unittest.TestCase):
         self.assertNotIn("pyarrow", deps_section)
 
     def test_cli_version(self) -> None:
-        self.assertEqual(cli.VERSION, "0.3.4")
+        self.assertEqual(cli.VERSION, "0.3.5")
 
 
 class TestBJRPWireProtocol(unittest.TestCase):

@@ -420,6 +420,19 @@ class BJRPHost:
                         pass
                 res = dict(res)
                 res["job_id"] = job_id
+            except KeyboardInterrupt:
+                msg = "KeyboardInterrupt: Execution interrupted (session state preserved)."
+                res = {
+                    "ok": False,
+                    "is_error": True,
+                    "interrupted": True,
+                    "job_id": job_id,
+                    "stdout": "",
+                    "stderr": msg,
+                    "result": "",
+                    "png_paths": [],
+                    "output": msg,
+                }
             except Exception as exc:
                 res = {
                     "ok": False,

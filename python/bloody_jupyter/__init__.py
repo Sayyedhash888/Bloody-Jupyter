@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional
 
 from .wrangler import WRANGLER_MIME, apply_transform, build_wrangler_payload, generate_code_step
 
-__version__ = "0.3.4"
+__version__ = "0.3.5"
 
 
 def _estimate_bytes(obj: Any) -> int:

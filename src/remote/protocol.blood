@@ -27,6 +27,8 @@ pub const MSG_EXEC_STREAM: u8 = 0x21u8
 pub const MSG_EXEC_DONE: u8 = 0x22u8
 pub const MSG_PNG_BLOB: u8 = 0x23u8
 pub const MSG_INTERRUPT: u8 = 0x24u8
+pub const MSG_JOB_STATUS: u8 = 0x25u8
+pub const MSG_JOB_ATTACH: u8 = 0x26u8
 
 // Data Wrangler message types
 pub const MSG_WRANGLE_REQ: u8 = 0x30u8
@@ -185,6 +187,8 @@ pub fn msg_type_name(msg_type: u8) -> str {
         0x22u8 => "EXEC_DONE",
         0x23u8 => "PNG_BLOB",
         0x24u8 => "INTERRUPT",
+        0x25u8 => "JOB_STATUS",
+        0x26u8 => "JOB_ATTACH",
         0x30u8 => "WRANGLE_REQ",
         0x31u8 => "WRANGLE_RES",
         0x40u8 => "VARS_REQ",

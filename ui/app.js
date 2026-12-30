@@ -483,7 +483,12 @@
               nb.metadata = resp.result.metadata || {};
               nb.selected = 0;
             } else if (typeof resp.result.content === "string") {
-              nb.cells[0].source = resp.result.content;
+              const MAX_TEXT_PREVIEW = 200000;
+              if (resp.result.content.length > MAX_TEXT_PREVIEW) {
+                nb.cells[0].source = resp.result.content.slice(0, MAX_TEXT_PREVIEW) + `\n\n# ... truncated (${resp.result.content.length} bytes total)`;
+              } else {
+                nb.cells[0].source = resp.result.content;
+              }
             }
           }
           state.tabs.push(nb);
@@ -1612,15 +1617,11 @@
   const _bjWidgets = new Map();
 
   function hydrateScripts(container) {
-    container.querySelectorAll("script").forEach((oldScript) => {
-      const s = document.createElement("script");
-      for (const attr of oldScript.attributes) {
-        s.setAttribute(attr.name, attr.value);
-      }
-      s.async = false;
-      if (oldScript.textContent) s.textContent = oldScript.textContent;
-      oldScript.parentNode.replaceChild(s, oldScript);
-    });
+    // Safety guard: executing arbitrary <script> tags from persisted text/html
+    // outputs directly inside the host WebView2 DOM can cause runaway memory
+    // growth and freeze the IDE (observed ~1.5 GB in 4s with Pygwalker outputs).
+    // Keep as a no-op until rendered inside an isolated sandboxed iframe.
+    void container;
   }
 
   function renderWidgetView(modelId) {

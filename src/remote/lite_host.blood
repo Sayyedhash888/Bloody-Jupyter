@@ -44,7 +44,7 @@ pub fn build_auth_err_json(reason: str) -> str {
 
 pub fn startup_banner(cfg: LiteHostConfig) -> str {
     let b = std.bytes.Bytes.new()
-    b.push_str("Bloody Jupyter v0.3.3 — Headless Lite Host\n")
+    b.push_str("Bloody Jupyter v0.3.5 — Headless Lite Host (persistent Python worker)\n")
     b.push_str("Listening on:    ${cfg.bind_ip}:${cfg.port}\n")
     b.push_str("Wrangler Engine: ${cfg.wrangler_engine}\n")
     b.push_str("Workspace:       ${cfg.workspace_root}\n")

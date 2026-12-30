@@ -188,7 +188,7 @@ def _apply_step(df: Any, step: Dict[str, Any]) -> Any:
 
     if op == "trim":
         out = df.copy()
-        cols = [col] if col and col in out.columns else list(out.select_dtypes(include="object").columns)
+        cols = [col] if col and col in out.columns else list(out.select_dtypes(include=["object", "str"]).columns)
         for c in cols:
             out[c] = out[c].apply(lambda x: x.strip() if isinstance(x, str) else x)
         return out

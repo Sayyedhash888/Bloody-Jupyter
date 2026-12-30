@@ -441,6 +441,11 @@ class PersistentSession:
     ) -> Dict[str, Any]:
         t0 = time.perf_counter()
         with self._lock:
+            stdout_buf: Optional[io.TextIOBase] = None
+            stderr_buf: Optional[io.TextIOBase] = None
+            err = ""
+            res_txt = ""
+            pngs: List[str] = []
             with self._exec_state_lock:
                 self._exec_thread_id = threading.get_ident()
             try:
@@ -452,14 +457,11 @@ class PersistentSession:
                         pass
                 self.exec_count += 1
                 if on_stream is not None:
-                    stdout_buf: io.TextIOBase = _CallbackWriter("stdout", on_stream)
-                    stderr_buf: io.TextIOBase = _CallbackWriter("stderr", on_stream)
+                    stdout_buf = _CallbackWriter("stdout", on_stream)
+                    stderr_buf = _CallbackWriter("stderr", on_stream)
                 else:
                     stdout_buf = io.StringIO()
                     stderr_buf = stdout_buf
-                err = ""
-                res_txt = ""
-                pngs: List[str] = []
 
                 stripped = code.strip()
                 if cell_type == "sql" or stripped.startswith("%%sql"):
@@ -491,33 +493,39 @@ class PersistentSession:
                     except Exception:
                         err = traceback.format_exc()
                     pngs = self._flush_figures()
-
-                stdout = stdout_buf.getvalue()
-                captured_stderr = stderr_buf.getvalue() if stderr_buf is not stdout_buf else ""
-                if err:
-                    stderr_out = (captured_stderr + ("\n" if captured_stderr else "") + err)
-                else:
-                    stderr_out = captured_stderr
-                duration_ms = int((time.perf_counter() - t0) * 1000)
-                parts = [p for p in (stdout.strip(), res_txt.strip()) if p]
-                for fp in pngs:
-                    parts.append(f"[Figure PNG: {fp}]")
-                combined = stderr_out.strip() if err else "\n".join(parts)
-                return {
-                    "ok": not bool(err),
-                    "is_error": bool(err),
-                    "interrupted": err.startswith("KeyboardInterrupt:"),
-                    "execution_count": self.exec_count,
-                    "duration_ms": duration_ms,
-                    "stdout": stdout,
-                    "stderr": stderr_out,
-                    "result": res_txt,
-                    "png_paths": pngs,
-                    "output": combined,
-                }
+            except KeyboardInterrupt:
+                err = "KeyboardInterrupt: Execution interrupted (session state preserved)."
             finally:
                 with self._exec_state_lock:
                     self._exec_thread_id = None
+
+            stdout = stdout_buf.getvalue() if stdout_buf is not None else ""
+            captured_stderr = (
+                stderr_buf.getvalue()
+                if stderr_buf is not None and stderr_buf is not stdout_buf
+                else ""
+            )
+            if err:
+                stderr_out = (captured_stderr + ("\n" if captured_stderr else "") + err)
+            else:
+                stderr_out = captured_stderr
+            duration_ms = int((time.perf_counter() - t0) * 1000)
+            parts = [p for p in (stdout.strip(), res_txt.strip()) if p]
+            for fp in pngs:
+                parts.append(f"[Figure PNG: {fp}]")
+            combined = stderr_out.strip() if err else "\n".join(parts)
+            return {
+                "ok": not bool(err),
+                "is_error": bool(err),
+                "interrupted": err.startswith("KeyboardInterrupt:"),
+                "execution_count": self.exec_count,
+                "duration_ms": duration_ms,
+                "stdout": stdout,
+                "stderr": stderr_out,
+                "result": res_txt,
+                "png_paths": pngs,
+                "output": combined,
+            }
 
     def inspect_vars(self) -> List[Dict[str, Any]]:
         out: List[Dict[str, Any]] = []
